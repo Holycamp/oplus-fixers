@@ -1,8 +1,8 @@
-//! Standalone 64-bit License-Free AIDL Face HAL (v3) for Tecno CK8nB (ColorOS 17 / Android 16+).
-//! - Multi-face support: up to 5 enrolled faces per user (`maxEnrollmentsPerUser = 5`).
-//! - Serialized camera ownership (`ACTIVE_CAM`) so enrolling a 2nd face never hits camera-busy black screen.
-//! - Stricter security: blur + face-symmetry rejection, dual-metric (HOG+LBP + 16x16 geometry),
-//!   and 2-consecutive-frame confirmation before unlock.
+//! Standalone 64-bit Neural-Network AIDL Face HAL (v4 - OpenCV SFace ONNX via tract-onnx).
+//! - Zero SenseTime blobs, zero `license.lic`, zero APK patches.
+//! - Uses `/vendor/etc/ck8nb_face/sface.onnx` (Apache 2.0) for 128-D deep face embeddings.
+//! - Multi-face (up to 5 faces), serialized camera handoff + retry, live ColorOS previewSurface,
+//!   blur rejection, and 2-consecutive-frame confirmation.
 
 #![allow(non_snake_case, dead_code, unused_imports)]
 
@@ -21,7 +21,6 @@ use aidl::android::hardware::biometrics::common::{
 };
 use aidl::android::hardware::biometrics::face::{
     AcquiredInfo::AcquiredInfo,
-    AuthenticationFrame::AuthenticationFrame,
     BaseFrame::BaseFrame,
     EnrollmentFrame::EnrollmentFrame,
     EnrollmentStage::EnrollmentStage,
@@ -44,8 +43,9 @@ use aidl::android::hardware::keymaster::{
 
 use camera_ndk::CameraSession;
 use face_engine::{
-    analyze_frame, list_enrolled_ids, load_all_faces, next_free_face_id, remove_faces, save_face,
-    similarity, thresholds, DetectResult, FaceDescriptor, ENROLL_SAMPLES, MAX_FACES_PER_USER,
+    analyze_frame, cosine_similarity, init_neural_model, list_enrolled_ids, load_all_faces,
+    match_threshold, next_free_face_id, remove_faces, save_face, DetectResult, EMBED_DIM,
+    ENROLL_SAMPLES, MAX_FACES_PER_USER,
 };
 use rsbinder::{hub, BinderResult, Interface, ProcessState, Strong};
 use std::ffi::CString;
@@ -101,7 +101,6 @@ fn release_active_camera() {
     }
     if let Ok(mut cam) = ACTIVE_CAM.lock() {
         if cam.take().is_some() {
-            // Brief pause so CameraService finishes tearing down the previous client
             std::thread::sleep(Duration::from_millis(60));
         }
     }
@@ -172,7 +171,7 @@ impl Interface for FaceSession {}
 
 impl ISession for FaceSession {
     fn generateChallenge(&self) -> BinderResult<()> {
-        let challenge: i64 = 0x434b_386e_4200_0003;
+        let challenge: i64 = 0x434b_386e_4200_0004;
         log_info(&format!("generateChallenge -> {challenge:#x}"));
         let _ = self.cb.onChallengeGenerated(challenge);
         Ok(())
@@ -207,6 +206,12 @@ impl ISession for FaceSession {
         let stop = Arc::new(AtomicBool::new(false));
         *ACTIVE_STOP.lock().unwrap() = Some(stop.clone());
 
+        if !init_neural_model() {
+            log_err("enroll aborted: /vendor/etc/ck8nb_face/sface.onnx not loaded");
+            let _ = self.cb.onError(FaceError::HW_UNAVAILABLE, 0);
+            return Ok(BnCancellationSignal::new_binder(CancelSignal { stop }));
+        }
+
         let Some(face_id) = next_free_face_id(self.user_id) else {
             log_err("enroll: max enrollments reached");
             let _ = self.cb.onError(FaceError::NO_SPACE, 0);
@@ -217,7 +222,7 @@ impl ISession for FaceSession {
         let cb = self.cb.clone();
         let user_id = self.user_id;
 
-        let samples: Arc<Mutex<Vec<FaceDescriptor>>> = Arc::new(Mutex::new(Vec::new()));
+        let samples: Arc<Mutex<Vec<[f32; EMBED_DIM]>>> = Arc::new(Mutex::new(Vec::new()));
         let last_sample = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
         let last_hint = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
         let done = Arc::new(AtomicBool::new(false));
@@ -235,16 +240,16 @@ impl ISession for FaceSession {
                 }
                 let now = Instant::now();
                 let mut ls = last_sample_cb.lock().unwrap();
-                if now.duration_since(*ls) < Duration::from_millis(160) {
+                if now.duration_since(*ls) < Duration::from_millis(220) {
                     return;
                 }
                 match analyze_frame(frame) {
-                    DetectResult::Good(desc) => {
+                    DetectResult::Good(emb) => {
                         *ls = now;
                         drop(ls);
                         let mut vec = samples_cb.lock().unwrap();
                         if vec.len() < ENROLL_SAMPLES {
-                            vec.push(desc);
+                            vec.push(emb);
                             let count = vec.len();
                             let remaining = (ENROLL_SAMPLES - count) as i32;
                             let _ = cb_frame.onEnrollmentFrame(&make_enroll_frame(AcquiredInfo::GOOD));
@@ -252,7 +257,7 @@ impl ISession for FaceSession {
                                 match save_face(user_id, face_id, &vec) {
                                     Ok(()) => {
                                         log_info(&format!(
-                                            "enrollment complete: saved face_id={face_id} ({count} samples) user={user_id}"
+                                            "SFace enrollment complete: face_id={face_id} ({count} embeddings) user={user_id}"
                                         ));
                                         done_cb.store(true, Ordering::SeqCst);
                                         stop_cb.store(true, Ordering::SeqCst);
@@ -266,7 +271,7 @@ impl ISession for FaceSession {
                                     }
                                 }
                             } else {
-                                log_info(&format!("enroll face_id={face_id} progress {count}/{ENROLL_SAMPLES}"));
+                                log_info(&format!("SFace enroll face_id={face_id} progress {count}/{ENROLL_SAMPLES}"));
                                 let _ = cb_frame.onEnrollmentProgress(face_id, remaining);
                             }
                         }
@@ -303,7 +308,6 @@ impl ISession for FaceSession {
                     }
                     let was_done = done.load(Ordering::SeqCst);
                     let was_cancelled = stop_bg.load(Ordering::SeqCst);
-                    // Only drop ACTIVE_CAM if our stop flag is still the active one
                     if let Ok(mut cam_g) = ACTIVE_CAM.lock() {
                         if let Ok(st_g) = ACTIVE_STOP.lock() {
                             if st_g.as_ref().map(|a| Arc::ptr_eq(a, &stop_bg)).unwrap_or(true) {
@@ -336,13 +340,18 @@ impl ISession for FaceSession {
         let stop = Arc::new(AtomicBool::new(false));
         *ACTIVE_STOP.lock().unwrap() = Some(stop.clone());
 
+        if !init_neural_model() {
+            let _ = self.cb.onError(FaceError::HW_UNAVAILABLE, 0);
+            return Ok(BnCancellationSignal::new_binder(CancelSignal { stop }));
+        }
+
         let faces = load_all_faces(self.user_id);
         if faces.is_empty() {
-            log_info("authenticate: no enrolled faces");
+            log_info("authenticate: no enrolled SFace templates");
             let _ = self.cb.onError(FaceError::UNABLE_TO_PROCESS, 0);
             return Ok(BnCancellationSignal::new_binder(CancelSignal { stop }));
         }
-        let (hog_thr, geo_thr) = thresholds(self.user_id);
+        let thr = match_threshold(self.user_id);
         let stop_bg = stop.clone();
         let cb = self.cb.clone();
         let matched = Arc::new(AtomicBool::new(false));
@@ -363,7 +372,7 @@ impl ISession for FaceSession {
                 }
                 let now = Instant::now();
                 let mut lc = last_check_cb.lock().unwrap();
-                if now.duration_since(*lc) < Duration::from_millis(55) {
+                if now.duration_since(*lc) < Duration::from_millis(80) {
                     return;
                 }
                 *lc = now;
@@ -372,22 +381,18 @@ impl ISession for FaceSession {
                 match analyze_frame(frame) {
                     DetectResult::Good(probe) => {
                         let mut best_id = 0i32;
-                        let mut best_h = 0.0f32;
-                        let mut best_g = 0.0f32;
+                        let mut best_sim = -1.0f32;
                         for (fid, list) in faces_cb.iter() {
                             for t in list {
-                                let (sh, sg) = similarity(&probe, t);
-                                if sh + sg > best_h + best_g {
-                                    best_h = sh;
-                                    best_g = sg;
+                                let s = cosine_similarity(&probe, t);
+                                if s > best_sim {
+                                    best_sim = s;
                                     best_id = *fid;
                                 }
                             }
                         }
-                        log_info(&format!(
-                            "auth face={best_id} hog={best_h:.3}({hog_thr:.2}) geo={best_g:.3}({geo_thr:.2})"
-                        ));
-                        if best_id > 0 && best_h >= hog_thr && best_g >= geo_thr {
+                        log_info(&format!("SFace auth face={best_id} sim={best_sim:.3} (thr={thr:.2})"));
+                        if best_id > 0 && best_sim >= thr {
                             let s = streak_cb.fetch_add(1, Ordering::SeqCst) + 1;
                             if s >= 2 && !matched_cb.swap(true, Ordering::SeqCst) {
                                 stop_cb.store(true, Ordering::SeqCst);
@@ -577,7 +582,11 @@ impl IFace for FaceHal {
 }
 
 fn main() {
-    log_info("Ck8nbFaceHal v3 starting (multi-face, high-security, license-free AIDL Face HAL)");
+    log_info("Ck8nbFaceHal v4 starting (SFace Neural Network ONNX AIDL Face HAL)");
+    // Preload SFace ONNX model in background so service registers immediately at boot.
+    std::thread::spawn(|| {
+        let _ = init_neural_model();
+    });
     if let Err(e) = ProcessState::init_default() {
         log_err(&format!("binder init failed: {e:?}"));
         std::process::exit(1);

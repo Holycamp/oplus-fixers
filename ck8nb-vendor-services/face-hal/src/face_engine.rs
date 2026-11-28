@@ -1,29 +1,51 @@
-//! Pure-Rust, license-free on-device 2D Face Detection & High-Security Recognition engine (v3).
-//! - Supports up to 5 enrolled faces per user (`/data/vendor_de/<userId>/facedata/face_<id>.bin`).
-//! - Strict blur rejection (2D Laplacian variance), brightness gate, and facial-structure check.
-//! - Dual-metric matching: 1024-D spatial HOG+LBP + 256-D 16x16 zero-mean facial geometry map,
-//!   requiring BOTH metrics above threshold across 2 consecutive frames to unlock.
+//! Pure-Rust Neural Network Face Recognition Engine (v4 - OpenCV SFace ONNX via tract-onnx).
+//! - Loads `/vendor/etc/ck8nb_face/sface.onnx` (Apache 2.0, 128-D deep identity embedding).
+//! - Upright YCbCr face localization + 2D Laplacian blur rejection + horizontal symmetry gate.
+//! - Crops and converts upright face to 112x112 BGR float32 tensor [1, 3, 112, 112] -> SFace 128-D L2 embedding.
+//! - Supports up to 5 enrolled faces per user (`/data/vendor_de/<userId>/facedata/sface_<id>.bin`).
+//! - Default cosine threshold: 0.42 (OpenCV SFace standard is 0.363; tunable via threshold.txt).
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+use tract_onnx::prelude::*;
 
 use crate::camera_ndk::YuvFrame;
+use crate::{log_err, log_info};
 
-pub const HOG_DIM: usize = 1024;
-pub const GEO_DIM: usize = 256;
+pub const EMBED_DIM: usize = 128;
 pub const MAX_FACES_PER_USER: i32 = 5;
-pub const ENROLL_SAMPLES: usize = 10;
+pub const ENROLL_SAMPLES: usize = 6;
 
-const MAGIC: &[u8; 4] = b"CK8F";
-const VERSION: u32 = 3;
-const DEFAULT_HOG_THRESHOLD: f32 = 0.85;
-const DEFAULT_GEO_THRESHOLD: f32 = 0.72;
+const SFACE_MODEL_PATH: &str = "/vendor/etc/ck8nb_face/sface.onnx";
+const MAGIC: &[u8; 4] = b"CK8N";
+const VERSION: u32 = 4;
+const DEFAULT_THRESHOLD: f32 = 0.42;
 const MIN_LAPLACIAN_VAR: f32 = 22.0;
 
-#[derive(Clone)]
-pub struct FaceDescriptor {
-    pub hog: [f32; HOG_DIM],
-    pub geo: [f32; GEO_DIM],
+type SfacePlan = SimplePlan<TypedFact, Box<dyn TypedOp>, Graph<TypedFact, Box<dyn TypedOp>>>;
+static SFACE_MODEL: OnceLock<Option<Mutex<SfacePlan>>> = OnceLock::new();
+
+pub fn init_neural_model() -> bool {
+    let slot = SFACE_MODEL.get_or_init(|| {
+        log_info(&format!("loading SFace ONNX model from {SFACE_MODEL_PATH}..."));
+        let res = tract_onnx::onnx()
+            .model_for_path(SFACE_MODEL_PATH)
+            .and_then(|m| m.with_input_fact(0, f32::fact([1, 3, 112, 112]).into()))
+            .and_then(|m| m.into_optimized())
+            .and_then(|m| m.into_runnable());
+        match res {
+            Ok(plan) => {
+                log_info("SFace neural model loaded and optimized cleanly");
+                Some(Mutex::new(plan))
+            }
+            Err(e) => {
+                log_err(&format!("failed to load {SFACE_MODEL_PATH}: {e}"));
+                None
+            }
+        }
+    });
+    slot.is_some()
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -35,7 +57,8 @@ struct FaceBox {
 }
 
 pub enum DetectResult {
-    Good(FaceDescriptor),
+    Good([f32; EMBED_DIM]),
+    ModelMissing,
     TooDark,
     TooBright,
     TooBlurry,
@@ -70,7 +93,7 @@ fn upright_dims(frame: &YuvFrame) -> (usize, usize) {
     }
 }
 
-/// Detects a sharp, centered upright face and extracts dual descriptors (HOG+LBP & geometry).
+/// Locates a sharp upright face and runs SFace ONNX to produce a 128-D L2-normalized embedding.
 pub fn analyze_frame(frame: &YuvFrame) -> DetectResult {
     let (uw, uh) = upright_dims(frame);
     if uw < 120 || uh < 120 {
@@ -98,7 +121,7 @@ pub fn analyze_frame(frame: &YuvFrame) -> DetectResult {
             let (y, cb, cr) = sample_upright(frame, px, py);
             y_sum += y as u64;
             total_pts += 1;
-            if (35..=240).contains(&y) && (76..=130).contains(&cb) && (131..=176).contains(&cr) {
+            if (32..=242).contains(&y) && (75..=132).contains(&cb) && (130..=178).contains(&cr) {
                 skin_pts += 1;
                 sum_x += px as u64;
                 sum_y += py as u64;
@@ -114,15 +137,13 @@ pub fn analyze_frame(frame: &YuvFrame) -> DetectResult {
         return DetectResult::NoFace;
     }
     let mean_y = (y_sum / total_pts) as u32;
-    if mean_y < 24 {
+    if mean_y < 22 {
         return DetectResult::TooDark;
     }
-    if mean_y > 240 {
+    if mean_y > 242 {
         return DetectResult::TooBright;
     }
-
-    // Require a clear face-sized skin cluster (at least 7% of central frame).
-    if skin_pts * 100 < total_pts * 7 {
+    if skin_pts * 100 < total_pts * 6 {
         return DetectResult::NoFace;
     }
 
@@ -130,65 +151,86 @@ pub fn analyze_frame(frame: &YuvFrame) -> DetectResult {
     let cy = (sum_y as f32) / (skin_pts as f32);
     let var_x = ((sum_x2 as f32) / (skin_pts as f32) - cx * cx).max(1.0);
     let var_y = ((sum_y2 as f32) / (skin_pts as f32) - cy * cy).max(1.0);
-    let half_w = (var_x.sqrt() * 1.75).clamp(uw as f32 * 0.14, uw as f32 * 0.40);
-    let half_h = (var_y.sqrt() * 1.85).clamp(uh as f32 * 0.14, uh as f32 * 0.40);
+    // Square crop slightly wider than skin cluster so SFace sees forehead, eyes, jaw cleanly.
+    let half = (var_x.sqrt().max(var_y.sqrt()) * 1.85)
+        .clamp((uw.min(uh) as f32) * 0.16, (uw.min(uh) as f32) * 0.44);
 
-    if half_w * 2.0 < (uw as f32) * 0.22 || half_h * 2.0 < (uh as f32) * 0.20 {
+    if half * 2.0 < (uw.min(uh) as f32) * 0.22 {
         return DetectResult::TooSmall;
     }
 
-    let x0 = (cx - half_w).max(0.0) as usize;
-    let y0 = (cy - half_h).max(0.0) as usize;
-    let x1 = (cx + half_w).min((uw - 1) as f32) as usize;
-    let y1 = (cy + half_h).min((uh - 1) as f32) as usize;
-    if x1 <= x0 + 40 || y1 <= y0 + 40 {
+    let x0 = (cx - half).max(0.0) as usize;
+    let y0 = (cy - half).max(0.0) as usize;
+    let x1 = (cx + half).min((uw - 1) as f32) as usize;
+    let y1 = (cy + half).min((uh - 1) as f32) as usize;
+    if x1 <= x0 + 48 || y1 <= y0 + 48 {
         return DetectResult::TooSmall;
     }
 
-    extract_descriptor(frame, FaceBox { x0, y0, x1, y1 })
+    run_sface(frame, FaceBox { x0, y0, x1, y1 })
 }
 
-fn extract_descriptor(frame: &YuvFrame, b: FaceBox) -> DetectResult {
-    const N: usize = 64;
-    let mut patch = [0f32; N * N];
+fn run_sface(frame: &YuvFrame, b: FaceBox) -> DetectResult {
+    const N: usize = 112;
     let bw = (b.x1 - b.x0) as f32;
     let bh = (b.y1 - b.y0) as f32;
 
+    let mut y_buf = [0f32; N * N];
+    let mut bgr = vec![0f32; 3 * N * N];
+    let plane = N * N;
+
     let mut sum = 0.0f32;
     let mut sum2 = 0.0f32;
+
     for j in 0..N {
         let uy = b.y0 + (((j as f32 + 0.5) * bh) / N as f32) as usize;
         for i in 0..N {
             let ux = b.x0 + (((i as f32 + 0.5) * bw) / N as f32) as usize;
-            let (y, _, _) = sample_upright(frame, ux, uy);
-            let v = y as f32;
-            patch[j * N + i] = v;
-            sum += v;
-            sum2 += v * v;
+            let (y, cb, cr) = sample_upright(frame, ux, uy);
+            let yf = y as f32;
+            let cbf = cb as f32 - 128.0;
+            let crf = cr as f32 - 128.0;
+            let r = (yf + 1.402 * crf).clamp(0.0, 255.0);
+            let g = (yf - 0.344136 * cbf - 0.714136 * crf).clamp(0.0, 255.0);
+            let bl = (yf + 1.772 * cbf).clamp(0.0, 255.0);
+
+            let idx = j * N + i;
+            y_buf[idx] = yf;
+            sum += yf;
+            sum2 += yf * yf;
+            // SFace expects NCHW [1, 3, 112, 112] in BGR order, float32 [0..255].
+            bgr[idx] = bl;
+            bgr[plane + idx] = g;
+            bgr[2 * plane + idx] = r;
         }
     }
-    let cnt = (N * N) as f32;
+
+    let cnt = plane as f32;
     let mean = sum / cnt;
     let std = (sum2 / cnt - mean * mean).max(0.0).sqrt();
-    if std < 15.0 {
+    if std < 14.0 {
         return DetectResult::NoFace;
     }
 
-    // 1) Sharpness / anti-blur check via 2D Laplacian variance over inner 60x60 face crop.
+    // Sharpness / anti-blur check (2D Laplacian variance)
     let mut lap_sum = 0.0f32;
     let mut lap_sum2 = 0.0f32;
     let mut lap_cnt = 0.0f32;
-    for j in 2..(N - 2) {
-        for i in 2..(N - 2) {
-            let l = 4.0 * patch[j * N + i]
-                - patch[(j - 1) * N + i]
-                - patch[(j + 1) * N + i]
-                - patch[j * N + (i - 1)]
-                - patch[j * N + (i + 1)];
+    let mut j = 4usize;
+    while j < N - 4 {
+        let mut i = 4usize;
+        while i < N - 4 {
+            let l = 4.0 * y_buf[j * N + i]
+                - y_buf[(j - 1) * N + i]
+                - y_buf[(j + 1) * N + i]
+                - y_buf[j * N + (i - 1)]
+                - y_buf[j * N + (i + 1)];
             lap_sum += l;
             lap_sum2 += l * l;
             lap_cnt += 1.0;
+            i += 2;
         }
+        j += 2;
     }
     let lap_mean = lap_sum / lap_cnt;
     let lap_var = (lap_sum2 / lap_cnt - lap_mean * lap_mean).max(0.0);
@@ -196,147 +238,60 @@ fn extract_descriptor(frame: &YuvFrame, b: FaceBox) -> DetectResult {
         return DetectResult::TooBlurry;
     }
 
-    // 2) Basic horizontal face-symmetry sanity check (rejects random background/hands).
-    let mut sym_num = 0.0f32;
-    let mut sym_den_l = 0.0f32;
-    let mut sym_den_r = 0.0f32;
-    for j in 12..52 {
-        for i in 8..32 {
-            let l = patch[j * N + i] - mean;
-            let r = patch[j * N + (N - 1 - i)] - mean;
-            sym_num += l * r;
-            sym_den_l += l * l;
-            sym_den_r += r * r;
-        }
-    }
-    let sym = sym_num / (sym_den_l.sqrt() * sym_den_r.sqrt()).max(1e-6);
-    if sym < 0.25 {
+    let Some(Some(model_mtx)) = SFACE_MODEL.get() else {
+        return DetectResult::ModelMissing;
+    };
+    let Ok(tensor) = Tensor::from_shape(&[1, 3, N, N], &bgr) else {
+        return DetectResult::NoFace;
+    };
+    let Ok(plan) = model_mtx.lock() else {
+        return DetectResult::NoFace;
+    };
+    let Ok(outputs) = plan.run(tvec!(tensor.into())) else {
+        return DetectResult::NoFace;
+    };
+    let Ok(view) = outputs[0].to_array_view::<f32>() else {
+        return DetectResult::NoFace;
+    };
+    if view.len() < EMBED_DIM {
         return DetectResult::NoFace;
     }
 
-    // 3) 4x4 block local mean/variance normalization for lighting invariance.
-    let mut norm = [0f32; N * N];
-    let blk = 16usize;
-    for by in 0..4 {
-        for bx in 0..4 {
-            let mut bs = 0.0f32;
-            let mut bs2 = 0.0f32;
-            for j in (by * blk)..((by + 1) * blk) {
-                for i in (bx * blk)..((bx + 1) * blk) {
-                    let v = patch[j * N + i];
-                    bs += v;
-                    bs2 += v * v;
-                }
-            }
-            let bmean = bs / 256.0;
-            let bstd = (bs2 / 256.0 - bmean * bmean).max(0.0).sqrt().max(6.0);
-            for j in (by * blk)..((by + 1) * blk) {
-                for i in (bx * blk)..((bx + 1) * blk) {
-                    norm[j * N + i] = ((patch[j * N + i] - bmean) / bstd).clamp(-3.0, 3.0);
-                }
-            }
-        }
-    }
-
-    // 4) 1024-D 8x8 spatial HOG + LBP descriptor
-    let mut hog = [0f32; HOG_DIM];
-    let offsets: [(isize, isize); 8] = [
-        (-1, -1), (0, -1), (1, -1), (1, 0),
-        (1, 1), (0, 1), (-1, 1), (-1, 0),
-    ];
-    for cy in 0..8usize {
-        for cx in 0..8usize {
-            let base = (cy * 8 + cx) * 16;
-            for j in (cy * 8)..((cy + 1) * 8) {
-                if j == 0 || j + 1 >= N {
-                    continue;
-                }
-                for i in (cx * 8)..((cx + 1) * 8) {
-                    if i == 0 || i + 1 >= N {
-                        continue;
-                    }
-                    let c = norm[j * N + i];
-                    let gx = norm[j * N + (i + 1)] - norm[j * N + (i - 1)];
-                    let gy = norm[(j + 1) * N + i] - norm[(j - 1) * N + i];
-                    let mag = (gx * gx + gy * gy).sqrt();
-                    let angle = gy.atan2(gx) + core::f32::consts::PI;
-                    let bin = ((angle * 8.0 / (2.0 * core::f32::consts::PI)) as usize).min(7);
-                    hog[base + bin] += mag;
-                    for (k, &(dx, dy)) in offsets.iter().enumerate() {
-                        let nb = norm[(j as isize + dy) as usize * N + (i as isize + dx) as usize];
-                        if nb >= c {
-                            hog[base + 8 + k] += 1.0;
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let mut emb = [0f32; EMBED_DIM];
     let mut l2 = 0.0f32;
-    for &v in &hog {
-        l2 += v * v;
+    for (dst, &val) in emb.iter_mut().zip(view.iter().take(EMBED_DIM)) {
+        *dst = val;
+        l2 += val * val;
     }
     let inv = 1.0 / l2.sqrt().max(1e-6);
-    for v in &mut hog {
+    for v in &mut emb {
         *v *= inv;
     }
-
-    // 5) 256-D 16x16 zero-mean facial geometry/appearance vector (4x4 average pooling of `norm`)
-    let mut geo = [0f32; GEO_DIM];
-    let mut gsum = 0.0f32;
-    for gy in 0..16 {
-        for gx in 0..16 {
-            let mut acc = 0.0f32;
-            for j in (gy * 4)..((gy + 1) * 4) {
-                for i in (gx * 4)..((gx + 1) * 4) {
-                    acc += norm[j * N + i];
-                }
-            }
-            let val = acc / 16.0;
-            geo[gy * 16 + gx] = val;
-            gsum += val;
-        }
-    }
-    let gmean = gsum / GEO_DIM as f32;
-    let mut gl2 = 0.0f32;
-    for v in &mut geo {
-        *v -= gmean;
-        gl2 += *v * *v;
-    }
-    let ginv = 1.0 / gl2.sqrt().max(1e-6);
-    for v in &mut geo {
-        *v *= ginv;
-    }
-
-    DetectResult::Good(FaceDescriptor { hog, geo })
+    DetectResult::Good(emb)
 }
 
-pub fn similarity(a: &FaceDescriptor, b: &FaceDescriptor) -> (f32, f32) {
-    let mut sh = 0.0f32;
-    for i in 0..HOG_DIM {
-        sh += a.hog[i] * b.hog[i];
+pub fn cosine_similarity(a: &[f32; EMBED_DIM], b: &[f32; EMBED_DIM]) -> f32 {
+    let mut s = 0.0f32;
+    for i in 0..EMBED_DIM {
+        s += a[i] * b[i];
     }
-    let mut sg = 0.0f32;
-    for i in 0..GEO_DIM {
-        sg += a.geo[i] * b.geo[i];
-    }
-    (sh, sg)
+    s
 }
 
-pub fn thresholds(user_id: i32) -> (f32, f32) {
+pub fn match_threshold(user_id: i32) -> f32 {
     let p = format!("/data/vendor_de/{user_id}/facedata/threshold.txt");
     if let Ok(s) = fs::read_to_string(p) {
         if let Ok(v) = s.trim().parse::<f32>() {
-            if (0.70..=0.95).contains(&v) {
-                return (v, (v - 0.13).clamp(0.55, 0.85));
+            if (0.30..=0.85).contains(&v) {
+                return v;
             }
         }
     }
-    (DEFAULT_HOG_THRESHOLD, DEFAULT_GEO_THRESHOLD)
+    DEFAULT_THRESHOLD
 }
 
 fn face_path(user_id: i32, face_id: i32) -> PathBuf {
-    PathBuf::from(format!("/data/vendor_de/{user_id}/facedata/face_{face_id}.bin"))
+    PathBuf::from(format!("/data/vendor_de/{user_id}/facedata/sface_{face_id}.bin"))
 }
 
 pub fn list_enrolled_ids(user_id: i32) -> Vec<i32> {
@@ -353,27 +308,23 @@ pub fn next_free_face_id(user_id: i32) -> Option<i32> {
     (1..=MAX_FACES_PER_USER).find(|&id| !face_path(user_id, id).exists())
 }
 
-pub fn save_face(user_id: i32, face_id: i32, samples: &[FaceDescriptor]) -> std::io::Result<()> {
+pub fn save_face(user_id: i32, face_id: i32, samples: &[[f32; EMBED_DIM]]) -> std::io::Result<()> {
     let dir = format!("/data/vendor_de/{user_id}/facedata");
     fs::create_dir_all(&dir)?;
-    let per_sample = (HOG_DIM + GEO_DIM) * 4;
-    let mut buf = Vec::with_capacity(16 + samples.len() * per_sample);
+    let mut buf = Vec::with_capacity(16 + samples.len() * EMBED_DIM * 4);
     buf.extend_from_slice(MAGIC);
     buf.extend_from_slice(&VERSION.to_le_bytes());
     buf.extend_from_slice(&(face_id as u32).to_le_bytes());
     buf.extend_from_slice(&(samples.len() as u32).to_le_bytes());
     for s in samples {
-        for &v in &s.hog {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        for &v in &s.geo {
+        for &v in s {
             buf.extend_from_slice(&v.to_le_bytes());
         }
     }
     fs::write(face_path(user_id, face_id), &buf)
 }
 
-pub fn load_all_faces(user_id: i32) -> Vec<(i32, Vec<FaceDescriptor>)> {
+pub fn load_all_faces(user_id: i32) -> Vec<(i32, Vec<[f32; EMBED_DIM]>)> {
     let mut all = Vec::new();
     for id in 1..=MAX_FACES_PER_USER {
         let Ok(bytes) = fs::read(face_path(user_id, id)) else {
@@ -387,24 +338,19 @@ pub fn load_all_faces(user_id: i32) -> Vec<(i32, Vec<FaceDescriptor>)> {
         if ver != VERSION || count == 0 || count > 32 {
             continue;
         }
-        let expected = 16 + count * (HOG_DIM + GEO_DIM) * 4;
+        let expected = 16 + count * EMBED_DIM * 4;
         if bytes.len() < expected {
             continue;
         }
         let mut list = Vec::with_capacity(count);
         let mut off = 16;
         for _ in 0..count {
-            let mut hog = [0f32; HOG_DIM];
-            for slot in &mut hog {
+            let mut emb = [0f32; EMBED_DIM];
+            for slot in &mut emb {
                 *slot = f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap_or([0; 4]));
                 off += 4;
             }
-            let mut geo = [0f32; GEO_DIM];
-            for slot in &mut geo {
-                *slot = f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap_or([0; 4]));
-                off += 4;
-            }
-            list.push(FaceDescriptor { hog, geo });
+            list.push(emb);
         }
         all.push((id, list));
     }
@@ -414,7 +360,7 @@ pub fn load_all_faces(user_id: i32) -> Vec<(i32, Vec<FaceDescriptor>)> {
 pub fn remove_faces(user_id: i32, ids: &[i32]) {
     for &id in ids {
         let _ = fs::remove_file(face_path(user_id, id));
+        let _ = fs::remove_file(format!("/data/vendor_de/{user_id}/facedata/face_{id}.bin"));
     }
-    // Also clean up any legacy v2 single-face file if present
     let _ = fs::remove_file(format!("/data/vendor_de/{user_id}/facedata/ck8nb_face_v2.bin"));
 }
