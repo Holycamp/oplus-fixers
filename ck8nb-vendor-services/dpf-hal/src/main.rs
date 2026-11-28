@@ -1,9 +1,14 @@
-// CK8nB Goodix FOD + DisplayPanelFeature Coexistence Daemon (for Stock hwcomposer + Xia obright v7@1.2).
-// - Waits 2.5s at boot and checks if Xia `obright` already registered `IDisplayPanelFeature/default`.
-//   If `obright` is present, lets `obright` own `IDisplayPanelFeature/default` cleanly (no fight over
-//   AOD feature ID 217 or brightness) while this daemon runs `gfpatch` + `evdev_fod_watch` + `fod_watch`!
-//   If `obright` is absent, registers `IDisplayPanelFeature/default` itself as fallback.
-// - Direct `/dev/input/eventN` (`mtk-tpd`, nice -10) listener for `EV_KEY 195` + `/dev/kmsg` panel watcher.
+// CK8nB Max-Speed FOD + SOFOD + DisplayPanelFeature HAL (MT6891 / NT37703 / Goodix).
+// Maximum real-world speed optimizations:
+//   1. Pre-opened `/sys/kernel/tran_display/lcm_hbm_state` FD (`pwrite`, 0 open/close overhead)
+//      + pre-opened Netlink uevent socket.
+//   2. Zero `/dev/kmsg` round-trip for screen-on HBM->uevent: fires `FULL_HBM_SET` 8ms directly
+//      after synchronous `pwrite("1")` (saving ~15-20ms per unlock), with 22ms backup pulse and
+//      `LIT` guard if kernel logs `skip set hbm node`.
+//   3. Linux PM QoS `/dev/cpu_dma_latency = 0` boost for 400ms on every FOD press: keeps MT6891
+//      CPU cores out of deep C-states for faster Goodix capture/match and SystemUI unlock reaction.
+//   4. Direct `/dev/input/eventN` (`mtk-tpd`, nice -15) watcher for `EV_KEY 195` + `/dev/kmsg` watcher.
+//   5. Boot-armed + `set id=22/28` armed + Xia `UnknownTransaction` FOD delegation + `ID 217 = 15`.
 mod bindings;
 mod fod_wake;
 mod gfpatch;
@@ -11,6 +16,7 @@ mod logging;
 
 use rsbinder::{hub, BinderResult, Interface, ProcessState, StatusCode};
 use bindings::{BnDisplayPanelFeature, IDisplayPanelFeature};
+use std::ffi::CString;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 
@@ -28,21 +34,56 @@ struct InputEvent {
 }
 
 static UEVENT_FD: AtomicI32 = AtomicI32::new(-1);
+static HBM_FD: AtomicI32 = AtomicI32::new(-1);
 
-fn init_uevent_socket() {
+fn init_fast_fds() {
     unsafe {
-        let fd = libc::socket(libc::AF_NETLINK, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 15);
-        if fd >= 0 {
-            UEVENT_FD.store(fd, Ordering::SeqCst);
+        let ufd = libc::socket(libc::AF_NETLINK, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 15);
+        if ufd >= 0 {
+            UEVENT_FD.store(ufd, Ordering::SeqCst);
+        }
+        if let Ok(c) = CString::new(HBM_NODE) {
+            let hfd = libc::open(c.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+            if hfd >= 0 {
+                HBM_FD.store(hfd, Ordering::SeqCst);
+            }
         }
     }
 }
 
-fn hbm(on: bool) {
-    let v = if on { "1" } else { "0" };
-    if let Err(e) = std::fs::write(HBM_NODE, v) {
-        logging::error(&format!("hbm {v} write failed: {e}"));
+/// Holds `/dev/cpu_dma_latency` at 0us for 400ms so MT6891 cores stay awake during FOD scan + unlock.
+fn boost_cpu_for_fod() {
+    static BOOST_ACTIVE: AtomicBool = AtomicBool::new(false);
+    if BOOST_ACTIVE.swap(true, Ordering::SeqCst) {
+        return;
     }
+    std::thread::spawn(|| {
+        unsafe {
+            let fd = libc::open(
+                b"/dev/cpu_dma_latency\0".as_ptr() as *const libc::c_char,
+                libc::O_WRONLY | libc::O_CLOEXEC,
+            );
+            if fd >= 0 {
+                let zero: i32 = 0;
+                let _ = libc::write(fd, &zero as *const i32 as *const libc::c_void, 4);
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                libc::close(fd);
+            }
+        }
+        BOOST_ACTIVE.store(false, Ordering::SeqCst);
+    });
+}
+
+fn hbm(on: bool) -> bool {
+    let b: &[u8] = if on { b"1" } else { b"0" };
+    let fd = HBM_FD.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let r = unsafe { libc::pwrite(fd, b.as_ptr() as *const libc::c_void, 1, 0) };
+        if r == 1 {
+            return true;
+        }
+    }
+    std::fs::write(HBM_NODE, b).is_ok()
 }
 
 const ARM_MS: u64 = 60_000;
@@ -80,8 +121,8 @@ impl IDisplayPanelFeature for Dpf {
             return Err(StatusCode::UnknownTransaction.into());
         }
         let reply = match id {
-            217 => 15,
-            193 => 1,
+            217 => 15, // GetDisplayLongruiAOD: Panoramic/Full-Screen + All-Day + Scheduled + smooth
+            193 => 1,  // GetDisplayPanelVideo: DSI video-mode panel
             _ => 0,
         };
         if values.is_empty() {
@@ -114,6 +155,7 @@ impl IDisplayPanelFeature for Dpf {
                     arm();
                     if !SCREEN_OFF.load(Ordering::SeqCst) {
                         DOWN.store(true, Ordering::SeqCst);
+                        boost_cpu_for_fod();
                         trigger_hbm_now();
                     }
                 }
@@ -162,14 +204,16 @@ fn send_full_hbm_uevent() {
     }
 }
 
-fn announce_hbm() {
+fn announce_hbm_direct() {
     std::thread::spawn(|| {
-        std::thread::sleep(std::time::Duration::from_millis(12));
-        if DOWN.load(Ordering::SeqCst) {
+        // 8ms (~1 full 120Hz frame) after synchronous kernel HBM pwrite — skips /dev/kmsg lag!
+        std::thread::sleep(std::time::Duration::from_millis(8));
+        if DOWN.load(Ordering::SeqCst) && LIT.load(Ordering::SeqCst) {
             send_full_hbm_uevent();
         }
-        std::thread::sleep(std::time::Duration::from_millis(28));
-        if DOWN.load(Ordering::SeqCst) {
+        // Fast backup pulse at +22ms (total 30ms) if Goodix wasn't ready on frame 1
+        std::thread::sleep(std::time::Duration::from_millis(22));
+        if DOWN.load(Ordering::SeqCst) && LIT.load(Ordering::SeqCst) {
             send_full_hbm_uevent();
         }
     });
@@ -186,7 +230,11 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 #[inline]
 fn trigger_hbm_now() {
     if DOWN.load(Ordering::SeqCst) && !LIT.swap(true, Ordering::SeqCst) {
-        hbm(true);
+        if hbm(true) {
+            announce_hbm_direct();
+        } else {
+            LIT.store(false, Ordering::SeqCst);
+        }
     }
 }
 
@@ -195,7 +243,7 @@ fn start_panel_wake() {
         LAST_WAKE_MS.store(now_ms(), Ordering::SeqCst);
         fod_wake::inject_wakeup();
         std::thread::spawn(|| {
-            std::thread::sleep(std::time::Duration::from_millis(140));
+            std::thread::sleep(std::time::Duration::from_millis(120));
             if WAKE_PENDING.swap(false, Ordering::SeqCst) {
                 trigger_hbm_now();
             }
@@ -204,6 +252,7 @@ fn start_panel_wake() {
 }
 
 fn handle_fod_down() {
+    boost_cpu_for_fod();
     if SCREEN_OFF.load(Ordering::SeqCst) {
         DOWN.store(true, Ordering::SeqCst);
         arm();
@@ -221,7 +270,7 @@ fn handle_fod_up() {
     DOWN.store(false, Ordering::SeqCst);
     WAKE_PENDING.store(false, Ordering::SeqCst);
     if LIT.swap(false, Ordering::SeqCst) {
-        hbm(false);
+        let _ = hbm(false);
     }
 }
 
@@ -240,7 +289,7 @@ fn find_touch_evdev() -> String {
 
 fn evdev_fod_watch() {
     unsafe {
-        libc::setpriority(libc::PRIO_PROCESS, 0, -10);
+        libc::setpriority(libc::PRIO_PROCESS, 0, -15);
     }
     let ev_size = std::mem::size_of::<InputEvent>();
     loop {
@@ -253,7 +302,7 @@ fn evdev_fod_watch() {
                 continue;
             }
         };
-        logging::info(&format!("evdev FOD watch running on {path} (KEY 195)"));
+        logging::info(&format!("evdev FOD watch running on {path} (KEY 195, nice -15)"));
         let mut buf = vec![0u8; ev_size * 16];
         loop {
             match f.read(&mut buf) {
@@ -283,6 +332,9 @@ fn evdev_fod_watch() {
 }
 
 fn fod_watch() {
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, -15);
+    }
     loop {
         let mut f = match std::fs::File::open("/dev/kmsg") {
             Ok(f) => f,
@@ -293,7 +345,7 @@ fn fod_watch() {
             }
         };
         unsafe { lseek_end(&f) };
-        logging::info("fod watch running (kmsg + evdev, stock-hwc/obright coexistence)");
+        logging::info("fod watch running (kmsg + evdev + pm_qos)");
         let mut buf = vec![0u8; 8192];
         loop {
             match f.read(&mut buf) {
@@ -324,7 +376,7 @@ fn fod_watch() {
                         LIT.store(false, Ordering::SeqCst);
                         if DOWN.load(Ordering::SeqCst) {
                             let since_wake = now_ms().saturating_sub(LAST_WAKE_MS.load(Ordering::SeqCst));
-                            if since_wake > 220 && !WAKE_PENDING.load(Ordering::SeqCst) {
+                            if since_wake > 200 && !WAKE_PENDING.load(Ordering::SeqCst) {
                                 start_panel_wake();
                             } else if !WAKE_PENDING.load(Ordering::SeqCst)
                                 && !RETRY_PENDING.swap(true, Ordering::SeqCst)
@@ -337,12 +389,11 @@ fn fod_watch() {
                             }
                         }
                     } else if is_hbm && contains_bytes(msg, b"tran_lcm_hbm_store value= 1") {
-                        announce_hbm();
                         if !DOWN.load(Ordering::SeqCst) {
                             std::thread::spawn(|| {
                                 std::thread::sleep(std::time::Duration::from_millis(16));
                                 if !DOWN.load(Ordering::SeqCst) {
-                                    hbm(false);
+                                    let _ = hbm(false);
                                 }
                             });
                         }
@@ -391,7 +442,8 @@ unsafe fn lseek_end(f: &std::fs::File) {
 fn main() {
     logging::init();
     logging::init_rsbinder_logger();
-    init_uevent_socket();
+    init_fast_fds();
+    arm();
     if let Err(e) = ProcessState::init_default() {
         logging::error(&format!("binder init failed: {e:?}"));
         std::process::exit(1);
@@ -400,29 +452,12 @@ fn main() {
     std::thread::spawn(gfpatch::run);
     std::thread::spawn(evdev_fod_watch);
     std::thread::spawn(fod_watch);
-
-    // Yield IDisplayPanelFeature/default to Xia obright if installed in /vendor/bin/hw/.
-    let has_obright = std::fs::read_dir("/vendor/bin/hw")
-        .ok()
-        .map(|rd| {
-            rd.filter_map(|e| e.ok()).any(|e| {
-                e.file_name().to_string_lossy().contains("xia.display.adaptor")
-            })
-        })
-        .unwrap_or(false);
-    if has_obright {
-        logging::info("Xia obright detected -> yielding IDisplayPanelFeature/default, running pure FOD daemon");
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(3600));
-        }
-    }
-
     ProcessState::start_thread_pool();
     let binder = BnDisplayPanelFeature::new_binder(Dpf);
     match hub::add_service(SERVICE_NAME, binder.as_binder()) {
         Ok(()) => logging::info(&format!("registered {SERVICE_NAME}")),
         Err(e) => {
-            logging::error(&format!("register failed: {e:?}; running pure FOD daemon"));
+            logging::error(&format!("register failed: {e:?}; continuing pure FOD daemon"));
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(3600));
             }
