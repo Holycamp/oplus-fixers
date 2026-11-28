@@ -1,39 +1,48 @@
-//! Pure-Rust, license-free on-device 2D Face Detection & Recognition engine.
-//! - Upright rotation from camera sensor orientation (0/90/180/270).
-//! - YCbCr skin-tone + local-contrast face localization (rejects dark/blank/non-face frames).
-//! - Illumination-normalized 64x64 crop -> 8x8 spatial HOG + LBP descriptor (1024-D L2-normalized).
-//! - Binary template storage in `/data/vendor_de/<userId>/facedata/ck8nb_face_v2.bin`.
+//! Pure-Rust, license-free on-device 2D Face Detection & High-Security Recognition engine (v3).
+//! - Supports up to 5 enrolled faces per user (`/data/vendor_de/<userId>/facedata/face_<id>.bin`).
+//! - Strict blur rejection (2D Laplacian variance), brightness gate, and facial-structure check.
+//! - Dual-metric matching: 1024-D spatial HOG+LBP + 256-D 16x16 zero-mean facial geometry map,
+//!   requiring BOTH metrics above threshold across 2 consecutive frames to unlock.
 
 use std::fs;
 use std::path::PathBuf;
 
 use crate::camera_ndk::YuvFrame;
 
-pub const DESC_DIM: usize = 1024;
-pub const FACE_ID_DEFAULT: i32 = 1;
+pub const HOG_DIM: usize = 1024;
+pub const GEO_DIM: usize = 256;
+pub const MAX_FACES_PER_USER: i32 = 5;
 pub const ENROLL_SAMPLES: usize = 10;
-const MAGIC: &[u8; 4] = b"CK8F";
-const VERSION: u32 = 2;
-const DEFAULT_THRESHOLD: f32 = 0.78;
 
-#[derive(Copy, Clone, Debug)]
-pub struct FaceBox {
-    pub x0: usize,
-    pub y0: usize,
-    pub x1: usize,
-    pub y1: usize,
+const MAGIC: &[u8; 4] = b"CK8F";
+const VERSION: u32 = 3;
+const DEFAULT_HOG_THRESHOLD: f32 = 0.85;
+const DEFAULT_GEO_THRESHOLD: f32 = 0.72;
+const MIN_LAPLACIAN_VAR: f32 = 22.0;
+
+#[derive(Clone)]
+pub struct FaceDescriptor {
+    pub hog: [f32; HOG_DIM],
+    pub geo: [f32; GEO_DIM],
 }
 
-#[derive(Debug)]
+#[derive(Copy, Clone, Debug)]
+struct FaceBox {
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+}
+
 pub enum DetectResult {
-    Good([f32; DESC_DIM]),
+    Good(FaceDescriptor),
     TooDark,
     TooBright,
+    TooBlurry,
     NoFace,
     TooSmall,
 }
 
-/// Sample (Y, Cb, Cr) in upright portrait coordinates (w_up x h_up).
 #[inline]
 fn sample_upright(frame: &YuvFrame, ux: usize, uy: usize) -> (u8, u8, u8) {
     let (sx, sy) = match frame.sensor_orientation {
@@ -61,14 +70,13 @@ fn upright_dims(frame: &YuvFrame) -> (usize, usize) {
     }
 }
 
-/// Detects a centered human face and extracts a 1024-D illumination-invariant descriptor.
+/// Detects a sharp, centered upright face and extracts dual descriptors (HOG+LBP & geometry).
 pub fn analyze_frame(frame: &YuvFrame) -> DetectResult {
     let (uw, uh) = upright_dims(frame);
     if uw < 120 || uh < 120 {
         return DetectResult::NoFace;
     }
 
-    // Subsample central 80% region at stride 4 for fast skin-cluster localization.
     let step = 4usize;
     let x_start = uw / 10;
     let x_end = uw - uw / 10;
@@ -90,8 +98,7 @@ pub fn analyze_frame(frame: &YuvFrame) -> DetectResult {
             let (y, cb, cr) = sample_upright(frame, px, py);
             y_sum += y as u64;
             total_pts += 1;
-            // Chai & Ngan YCbCr skin-tone range (broad enough for warm/cool indoor lighting).
-            if y >= 35 && y <= 240 && cb >= 75 && cb <= 132 && cr >= 130 && cr <= 178 {
+            if (35..=240).contains(&y) && (76..=130).contains(&cb) && (131..=176).contains(&cr) {
                 skin_pts += 1;
                 sum_x += px as u64;
                 sum_y += py as u64;
@@ -107,15 +114,15 @@ pub fn analyze_frame(frame: &YuvFrame) -> DetectResult {
         return DetectResult::NoFace;
     }
     let mean_y = (y_sum / total_pts) as u32;
-    if mean_y < 22 {
+    if mean_y < 24 {
         return DetectResult::TooDark;
     }
-    if mean_y > 242 {
+    if mean_y > 240 {
         return DetectResult::TooBright;
     }
 
-    // Require at least ~6% skin pixels in the central frame to count as a face candidate.
-    if skin_pts * 100 < total_pts * 6 {
+    // Require a clear face-sized skin cluster (at least 7% of central frame).
+    if skin_pts * 100 < total_pts * 7 {
         return DetectResult::NoFace;
     }
 
@@ -123,10 +130,10 @@ pub fn analyze_frame(frame: &YuvFrame) -> DetectResult {
     let cy = (sum_y as f32) / (skin_pts as f32);
     let var_x = ((sum_x2 as f32) / (skin_pts as f32) - cx * cx).max(1.0);
     let var_y = ((sum_y2 as f32) / (skin_pts as f32) - cy * cy).max(1.0);
-    let half_w = (var_x.sqrt() * 1.85).clamp(uw as f32 * 0.14, uw as f32 * 0.42);
-    let half_h = (var_y.sqrt() * 1.95).clamp(uh as f32 * 0.14, uh as f32 * 0.42);
+    let half_w = (var_x.sqrt() * 1.75).clamp(uw as f32 * 0.14, uw as f32 * 0.40);
+    let half_h = (var_y.sqrt() * 1.85).clamp(uh as f32 * 0.14, uh as f32 * 0.40);
 
-    if half_w * 2.0 < (uw as f32) * 0.20 || half_h * 2.0 < (uh as f32) * 0.18 {
+    if half_w * 2.0 < (uw as f32) * 0.22 || half_h * 2.0 < (uh as f32) * 0.20 {
         return DetectResult::TooSmall;
     }
 
@@ -134,20 +141,14 @@ pub fn analyze_frame(frame: &YuvFrame) -> DetectResult {
     let y0 = (cy - half_h).max(0.0) as usize;
     let x1 = (cx + half_w).min((uw - 1) as f32) as usize;
     let y1 = (cy + half_h).min((uh - 1) as f32) as usize;
-    if x1 <= x0 + 32 || y1 <= y0 + 32 {
+    if x1 <= x0 + 40 || y1 <= y0 + 40 {
         return DetectResult::TooSmall;
     }
 
-    let fbox = FaceBox { x0, y0, x1, y1 };
-    match extract_descriptor(frame, fbox) {
-        Some(desc) => DetectResult::Good(desc),
-        None => DetectResult::NoFace,
-    }
+    extract_descriptor(frame, FaceBox { x0, y0, x1, y1 })
 }
 
-/// Crops `fbox` to 64x64 grayscale, checks facial texture contrast (rejects flat walls/hands),
-/// applies 4x4 local contrast normalization, and extracts an 8x8 spatial HOG+LBP descriptor.
-fn extract_descriptor(frame: &YuvFrame, b: FaceBox) -> Option<[f32; DESC_DIM]> {
+fn extract_descriptor(frame: &YuvFrame, b: FaceBox) -> DetectResult {
     const N: usize = 64;
     let mut patch = [0f32; N * N];
     let bw = (b.x1 - b.x0) as f32;
@@ -169,12 +170,51 @@ fn extract_descriptor(frame: &YuvFrame, b: FaceBox) -> Option<[f32; DESC_DIM]> {
     let cnt = (N * N) as f32;
     let mean = sum / cnt;
     let std = (sum2 / cnt - mean * mean).max(0.0).sqrt();
-    // Reject flat/blank surfaces (walls, covered lens, uniform skin patch without facial features).
-    if std < 12.0 {
-        return None;
+    if std < 15.0 {
+        return DetectResult::NoFace;
     }
 
-    // 4x4 block local mean/variance normalization for strong lighting invariance.
+    // 1) Sharpness / anti-blur check via 2D Laplacian variance over inner 60x60 face crop.
+    let mut lap_sum = 0.0f32;
+    let mut lap_sum2 = 0.0f32;
+    let mut lap_cnt = 0.0f32;
+    for j in 2..(N - 2) {
+        for i in 2..(N - 2) {
+            let l = 4.0 * patch[j * N + i]
+                - patch[(j - 1) * N + i]
+                - patch[(j + 1) * N + i]
+                - patch[j * N + (i - 1)]
+                - patch[j * N + (i + 1)];
+            lap_sum += l;
+            lap_sum2 += l * l;
+            lap_cnt += 1.0;
+        }
+    }
+    let lap_mean = lap_sum / lap_cnt;
+    let lap_var = (lap_sum2 / lap_cnt - lap_mean * lap_mean).max(0.0);
+    if lap_var < MIN_LAPLACIAN_VAR {
+        return DetectResult::TooBlurry;
+    }
+
+    // 2) Basic horizontal face-symmetry sanity check (rejects random background/hands).
+    let mut sym_num = 0.0f32;
+    let mut sym_den_l = 0.0f32;
+    let mut sym_den_r = 0.0f32;
+    for j in 12..52 {
+        for i in 8..32 {
+            let l = patch[j * N + i] - mean;
+            let r = patch[j * N + (N - 1 - i)] - mean;
+            sym_num += l * r;
+            sym_den_l += l * l;
+            sym_den_r += r * r;
+        }
+    }
+    let sym = sym_num / (sym_den_l.sqrt() * sym_den_r.sqrt()).max(1e-6);
+    if sym < 0.25 {
+        return DetectResult::NoFace;
+    }
+
+    // 3) 4x4 block local mean/variance normalization for lighting invariance.
     let mut norm = [0f32; N * N];
     let blk = 16usize;
     for by in 0..4 {
@@ -198,21 +238,12 @@ fn extract_descriptor(frame: &YuvFrame, b: FaceBox) -> Option<[f32; DESC_DIM]> {
         }
     }
 
-    // 8x8 spatial cells (each 8x8 px), 16 features per cell -> 1024-D descriptor:
-    //   bins 0..8:  8-direction oriented gradient (HOG)
-    //   bins 8..16: 8-neighbor center-symmetric LBP / directional sign histogram
-    let mut desc = [0f32; DESC_DIM];
+    // 4) 1024-D 8x8 spatial HOG + LBP descriptor
+    let mut hog = [0f32; HOG_DIM];
     let offsets: [(isize, isize); 8] = [
-        (-1, -1),
-        (0, -1),
-        (1, -1),
-        (1, 0),
-        (1, 1),
-        (0, 1),
-        (-1, 1),
-        (-1, 0),
+        (-1, -1), (0, -1), (1, -1), (1, 0),
+        (1, 1), (0, 1), (-1, 1), (-1, 0),
     ];
-
     for cy in 0..8usize {
         for cx in 0..8usize {
             let base = (cy * 8 + cx) * 16;
@@ -228,106 +259,162 @@ fn extract_descriptor(frame: &YuvFrame, b: FaceBox) -> Option<[f32; DESC_DIM]> {
                     let gx = norm[j * N + (i + 1)] - norm[j * N + (i - 1)];
                     let gy = norm[(j + 1) * N + i] - norm[(j - 1) * N + i];
                     let mag = (gx * gx + gy * gy).sqrt();
-                    let angle = gy.atan2(gx) + core::f32::consts::PI; // [0, 2pi]
+                    let angle = gy.atan2(gx) + core::f32::consts::PI;
                     let bin = ((angle * 8.0 / (2.0 * core::f32::consts::PI)) as usize).min(7);
-                    desc[base + bin] += mag;
-
+                    hog[base + bin] += mag;
                     for (k, &(dx, dy)) in offsets.iter().enumerate() {
                         let nb = norm[(j as isize + dy) as usize * N + (i as isize + dx) as usize];
                         if nb >= c {
-                            desc[base + 8 + k] += 1.0;
+                            hog[base + 8 + k] += 1.0;
                         }
                     }
                 }
             }
         }
     }
-
-    // L2 normalize entire descriptor
     let mut l2 = 0.0f32;
-    for &v in &desc {
+    for &v in &hog {
         l2 += v * v;
     }
     let inv = 1.0 / l2.sqrt().max(1e-6);
-    for v in &mut desc {
+    for v in &mut hog {
         *v *= inv;
     }
-    Some(desc)
-}
 
-pub fn cosine_similarity(a: &[f32; DESC_DIM], b: &[f32; DESC_DIM]) -> f32 {
-    let mut s = 0.0f32;
-    for i in 0..DESC_DIM {
-        s += a[i] * b[i];
+    // 5) 256-D 16x16 zero-mean facial geometry/appearance vector (4x4 average pooling of `norm`)
+    let mut geo = [0f32; GEO_DIM];
+    let mut gsum = 0.0f32;
+    for gy in 0..16 {
+        for gx in 0..16 {
+            let mut acc = 0.0f32;
+            for j in (gy * 4)..((gy + 1) * 4) {
+                for i in (gx * 4)..((gx + 1) * 4) {
+                    acc += norm[j * N + i];
+                }
+            }
+            let val = acc / 16.0;
+            geo[gy * 16 + gx] = val;
+            gsum += val;
+        }
     }
-    s
+    let gmean = gsum / GEO_DIM as f32;
+    let mut gl2 = 0.0f32;
+    for v in &mut geo {
+        *v -= gmean;
+        gl2 += *v * *v;
+    }
+    let ginv = 1.0 / gl2.sqrt().max(1e-6);
+    for v in &mut geo {
+        *v *= ginv;
+    }
+
+    DetectResult::Good(FaceDescriptor { hog, geo })
 }
 
-pub fn template_path(user_id: i32) -> PathBuf {
-    PathBuf::from(format!("/data/vendor_de/{user_id}/facedata/ck8nb_face_v2.bin"))
+pub fn similarity(a: &FaceDescriptor, b: &FaceDescriptor) -> (f32, f32) {
+    let mut sh = 0.0f32;
+    for i in 0..HOG_DIM {
+        sh += a.hog[i] * b.hog[i];
+    }
+    let mut sg = 0.0f32;
+    for i in 0..GEO_DIM {
+        sg += a.geo[i] * b.geo[i];
+    }
+    (sh, sg)
 }
 
-pub fn match_threshold(user_id: i32) -> f32 {
+pub fn thresholds(user_id: i32) -> (f32, f32) {
     let p = format!("/data/vendor_de/{user_id}/facedata/threshold.txt");
     if let Ok(s) = fs::read_to_string(p) {
         if let Ok(v) = s.trim().parse::<f32>() {
-            if (0.50..=0.95).contains(&v) {
-                return v;
+            if (0.70..=0.95).contains(&v) {
+                return (v, (v - 0.13).clamp(0.55, 0.85));
             }
         }
     }
-    DEFAULT_THRESHOLD
+    (DEFAULT_HOG_THRESHOLD, DEFAULT_GEO_THRESHOLD)
 }
 
-pub fn save_templates(user_id: i32, templates: &[[f32; DESC_DIM]]) -> std::io::Result<()> {
+fn face_path(user_id: i32, face_id: i32) -> PathBuf {
+    PathBuf::from(format!("/data/vendor_de/{user_id}/facedata/face_{face_id}.bin"))
+}
+
+pub fn list_enrolled_ids(user_id: i32) -> Vec<i32> {
+    let mut ids = Vec::new();
+    for id in 1..=MAX_FACES_PER_USER {
+        if face_path(user_id, id).exists() {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+pub fn next_free_face_id(user_id: i32) -> Option<i32> {
+    (1..=MAX_FACES_PER_USER).find(|&id| !face_path(user_id, id).exists())
+}
+
+pub fn save_face(user_id: i32, face_id: i32, samples: &[FaceDescriptor]) -> std::io::Result<()> {
     let dir = format!("/data/vendor_de/{user_id}/facedata");
     fs::create_dir_all(&dir)?;
-    let mut buf = Vec::with_capacity(16 + templates.len() * DESC_DIM * 4);
+    let per_sample = (HOG_DIM + GEO_DIM) * 4;
+    let mut buf = Vec::with_capacity(16 + samples.len() * per_sample);
     buf.extend_from_slice(MAGIC);
     buf.extend_from_slice(&VERSION.to_le_bytes());
-    buf.extend_from_slice(&(FACE_ID_DEFAULT as u32).to_le_bytes());
-    buf.extend_from_slice(&(templates.len() as u32).to_le_bytes());
-    for t in templates {
-        for &v in t {
+    buf.extend_from_slice(&(face_id as u32).to_le_bytes());
+    buf.extend_from_slice(&(samples.len() as u32).to_le_bytes());
+    for s in samples {
+        for &v in &s.hog {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        for &v in &s.geo {
             buf.extend_from_slice(&v.to_le_bytes());
         }
     }
-    fs::write(template_path(user_id), &buf)
+    fs::write(face_path(user_id, face_id), &buf)
 }
 
-pub fn load_templates(user_id: i32) -> Vec<[f32; DESC_DIM]> {
-    let Ok(bytes) = fs::read(template_path(user_id)) else {
-        return Vec::new();
-    };
-    if bytes.len() < 16 || &bytes[0..4] != MAGIC {
-        return Vec::new();
-    }
-    let ver = u32::from_le_bytes(bytes[4..8].try_into().unwrap_or([0; 4]));
-    let count = u32::from_le_bytes(bytes[12..16].try_into().unwrap_or([0; 4])) as usize;
-    if ver != VERSION || count == 0 || count > 32 {
-        return Vec::new();
-    }
-    let expected = 16 + count * DESC_DIM * 4;
-    if bytes.len() < expected {
-        return Vec::new();
-    }
-    let mut out = Vec::with_capacity(count);
-    let mut off = 16;
-    for _ in 0..count {
-        let mut v = [0f32; DESC_DIM];
-        for slot in &mut v {
-            *slot = f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap_or([0; 4]));
-            off += 4;
+pub fn load_all_faces(user_id: i32) -> Vec<(i32, Vec<FaceDescriptor>)> {
+    let mut all = Vec::new();
+    for id in 1..=MAX_FACES_PER_USER {
+        let Ok(bytes) = fs::read(face_path(user_id, id)) else {
+            continue;
+        };
+        if bytes.len() < 16 || &bytes[0..4] != MAGIC {
+            continue;
         }
-        out.push(v);
+        let ver = u32::from_le_bytes(bytes[4..8].try_into().unwrap_or([0; 4]));
+        let count = u32::from_le_bytes(bytes[12..16].try_into().unwrap_or([0; 4])) as usize;
+        if ver != VERSION || count == 0 || count > 32 {
+            continue;
+        }
+        let expected = 16 + count * (HOG_DIM + GEO_DIM) * 4;
+        if bytes.len() < expected {
+            continue;
+        }
+        let mut list = Vec::with_capacity(count);
+        let mut off = 16;
+        for _ in 0..count {
+            let mut hog = [0f32; HOG_DIM];
+            for slot in &mut hog {
+                *slot = f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap_or([0; 4]));
+                off += 4;
+            }
+            let mut geo = [0f32; GEO_DIM];
+            for slot in &mut geo {
+                *slot = f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap_or([0; 4]));
+                off += 4;
+            }
+            list.push(FaceDescriptor { hog, geo });
+        }
+        all.push((id, list));
     }
-    out
+    all
 }
 
-pub fn has_enrollment(user_id: i32) -> bool {
-    !load_templates(user_id).is_empty()
-}
-
-pub fn remove_enrollment(user_id: i32) {
-    let _ = fs::remove_file(template_path(user_id));
+pub fn remove_faces(user_id: i32, ids: &[i32]) {
+    for &id in ids {
+        let _ = fs::remove_file(face_path(user_id, id));
+    }
+    // Also clean up any legacy v2 single-face file if present
+    let _ = fs::remove_file(format!("/data/vendor_de/{user_id}/facedata/ck8nb_face_v2.bin"));
 }

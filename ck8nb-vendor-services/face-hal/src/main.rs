@@ -1,8 +1,8 @@
-//! Standalone 64-bit License-Free AIDL Face HAL for Tecno CK8nB (ColorOS 17 / Android 16+).
-//! Registers `android.hardware.biometrics.face.IFace/default` (sensorId=1, halControlsPreview=true).
-//! Opens the front camera directly via `libcamera2ndk_vendor.so` + `libmediandk.so`, attaches
-//! ColorOS's `previewSurface` for live enrollment preview, and runs pure-Rust face recognition
-//! with zero proprietary blobs and zero `license.lic` dependency.
+//! Standalone 64-bit License-Free AIDL Face HAL (v3) for Tecno CK8nB (ColorOS 17 / Android 16+).
+//! - Multi-face support: up to 5 enrolled faces per user (`maxEnrollmentsPerUser = 5`).
+//! - Serialized camera ownership (`ACTIVE_CAM`) so enrolling a 2nd face never hits camera-busy black screen.
+//! - Stricter security: blur + face-symmetry rejection, dual-metric (HOG+LBP + 16x16 geometry),
+//!   and 2-consecutive-frame confirmation before unlock.
 
 #![allow(non_snake_case, dead_code, unused_imports)]
 
@@ -44,18 +44,21 @@ use aidl::android::hardware::keymaster::{
 
 use camera_ndk::CameraSession;
 use face_engine::{
-    analyze_frame, cosine_similarity, has_enrollment, load_templates, match_threshold,
-    remove_enrollment, save_templates, DetectResult, DESC_DIM, ENROLL_SAMPLES, FACE_ID_DEFAULT,
+    analyze_frame, list_enrolled_ids, load_all_faces, next_free_face_id, remove_faces, save_face,
+    similarity, thresholds, DetectResult, FaceDescriptor, ENROLL_SAMPLES, MAX_FACES_PER_USER,
 };
 use rsbinder::{hub, BinderResult, Interface, ProcessState, Strong};
 use std::ffi::CString;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const SERVICE_NAME: &str = "android.hardware.biometrics.face.IFace/default";
 const ANDROID_LOG_INFO: libc::c_int = 4;
 const ANDROID_LOG_ERROR: libc::c_int = 6;
+
+static ACTIVE_CAM: Mutex<Option<CameraSession>> = Mutex::new(None);
+static ACTIVE_STOP: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 
 #[link(name = "log")]
 extern "C" {
@@ -90,6 +93,39 @@ pub fn log_err(msg: &str) {
     }
 }
 
+fn release_active_camera() {
+    if let Ok(mut st) = ACTIVE_STOP.lock() {
+        if let Some(prev) = st.take() {
+            prev.store(true, Ordering::SeqCst);
+        }
+    }
+    if let Ok(mut cam) = ACTIVE_CAM.lock() {
+        if cam.take().is_some() {
+            // Brief pause so CameraService finishes tearing down the previous client
+            std::thread::sleep(Duration::from_millis(60));
+        }
+    }
+}
+
+fn open_camera_with_retry(
+    preview: Option<&NativeHandle>,
+    stop: Arc<AtomicBool>,
+    make_cb: impl Fn() -> Box<dyn FnMut(&camera_ndk::YuvFrame) + Send>,
+) -> Result<CameraSession, String> {
+    let mut last_err = String::new();
+    for attempt in 0..5 {
+        match CameraSession::start(preview, stop.clone(), make_cb()) {
+            Ok(cam) => return Ok(cam),
+            Err(e) => {
+                log_err(&format!("camera start attempt {} failed: {e}", attempt + 1));
+                last_err = e;
+                std::thread::sleep(Duration::from_millis(120));
+            }
+        }
+    }
+    Err(last_err)
+}
+
 fn empty_hat() -> HardwareAuthToken {
     HardwareAuthToken {
         challenge: 0,
@@ -98,19 +134,6 @@ fn empty_hat() -> HardwareAuthToken {
         authenticatorType: HardwareAuthenticatorType::NONE,
         timestamp: Timestamp { milliSeconds: 0 },
         mac: Vec::new(),
-    }
-}
-
-fn make_auth_frame(info: AcquiredInfo) -> AuthenticationFrame {
-    AuthenticationFrame {
-        data: BaseFrame {
-            acquiredInfo: info,
-            vendorCode: 0,
-            pan: 0.0,
-            tilt: 0.0,
-            distance: 0.0,
-            isCancellable: true,
-        },
     }
 }
 
@@ -144,24 +167,12 @@ impl ICancellationSignal for CancelSignal {
 struct FaceSession {
     user_id: i32,
     cb: Strong<dyn ISessionCallback>,
-    active_stop: Arc<Mutex<Option<Arc<AtomicBool>>>>,
 }
 impl Interface for FaceSession {}
 
-impl FaceSession {
-    fn cancel_previous(&self) -> Arc<AtomicBool> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let mut guard = self.active_stop.lock().unwrap();
-        if let Some(prev) = guard.replace(stop.clone()) {
-            prev.store(true, Ordering::SeqCst);
-        }
-        stop
-    }
-}
-
 impl ISession for FaceSession {
     fn generateChallenge(&self) -> BinderResult<()> {
-        let challenge: i64 = 0x434b_386e_4200_0002;
+        let challenge: i64 = 0x434b_386e_4200_0003;
         log_info(&format!("generateChallenge -> {challenge:#x}"));
         let _ = self.cb.onChallengeGenerated(challenge);
         Ok(())
@@ -192,34 +203,39 @@ impl ISession for FaceSession {
             self.user_id,
             previewSurface.is_some()
         ));
-        let stop = self.cancel_previous();
+        release_active_camera();
+        let stop = Arc::new(AtomicBool::new(false));
+        *ACTIVE_STOP.lock().unwrap() = Some(stop.clone());
+
+        let Some(face_id) = next_free_face_id(self.user_id) else {
+            log_err("enroll: max enrollments reached");
+            let _ = self.cb.onError(FaceError::NO_SPACE, 0);
+            return Ok(BnCancellationSignal::new_binder(CancelSignal { stop }));
+        };
+
         let stop_bg = stop.clone();
         let cb = self.cb.clone();
         let user_id = self.user_id;
 
-        // Open the camera synchronously here so previewSurface NativeHandle is dup'd before return.
-        let samples: Arc<Mutex<Vec<[f32; DESC_DIM]>>> = Arc::new(Mutex::new(Vec::new()));
+        let samples: Arc<Mutex<Vec<FaceDescriptor>>> = Arc::new(Mutex::new(Vec::new()));
         let last_sample = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
         let last_hint = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
         let done = Arc::new(AtomicBool::new(false));
 
-        let samples_cb = samples.clone();
-        let last_sample_cb = last_sample.clone();
-        let last_hint_cb = last_hint.clone();
-        let done_cb = done.clone();
-        let stop_cb = stop.clone();
-        let cb_frame = cb.clone();
-
-        let cam_res = CameraSession::start(
-            previewSurface,
-            stop.clone(),
+        let cam_res = open_camera_with_retry(previewSurface, stop.clone(), || {
+            let samples_cb = samples.clone();
+            let last_sample_cb = last_sample.clone();
+            let last_hint_cb = last_hint.clone();
+            let done_cb = done.clone();
+            let stop_cb = stop.clone();
+            let cb_frame = cb.clone();
             Box::new(move |frame| {
                 if done_cb.load(Ordering::Relaxed) || stop_cb.load(Ordering::Relaxed) {
                     return;
                 }
                 let now = Instant::now();
                 let mut ls = last_sample_cb.lock().unwrap();
-                if now.duration_since(*ls) < Duration::from_millis(140) {
+                if now.duration_since(*ls) < Duration::from_millis(160) {
                     return;
                 }
                 match analyze_frame(frame) {
@@ -233,36 +249,37 @@ impl ISession for FaceSession {
                             let remaining = (ENROLL_SAMPLES - count) as i32;
                             let _ = cb_frame.onEnrollmentFrame(&make_enroll_frame(AcquiredInfo::GOOD));
                             if remaining == 0 {
-                                match save_templates(user_id, &vec) {
+                                match save_face(user_id, face_id, &vec) {
                                     Ok(()) => {
                                         log_info(&format!(
-                                            "enrollment complete: saved {count} templates for user={user_id}"
+                                            "enrollment complete: saved face_id={face_id} ({count} samples) user={user_id}"
                                         ));
                                         done_cb.store(true, Ordering::SeqCst);
                                         stop_cb.store(true, Ordering::SeqCst);
-                                        let _ = cb_frame.onEnrollmentProgress(FACE_ID_DEFAULT, 0);
+                                        let _ = cb_frame.onEnrollmentProgress(face_id, 0);
                                     }
                                     Err(e) => {
-                                        log_err(&format!("save_templates failed: {e}"));
+                                        log_err(&format!("save_face failed: {e}"));
                                         done_cb.store(true, Ordering::SeqCst);
                                         stop_cb.store(true, Ordering::SeqCst);
                                         let _ = cb_frame.onError(FaceError::UNABLE_TO_PROCESS, 0);
                                     }
                                 }
                             } else {
-                                log_info(&format!("enrollment progress {count}/{ENROLL_SAMPLES}"));
-                                let _ = cb_frame.onEnrollmentProgress(FACE_ID_DEFAULT, remaining);
+                                log_info(&format!("enroll face_id={face_id} progress {count}/{ENROLL_SAMPLES}"));
+                                let _ = cb_frame.onEnrollmentProgress(face_id, remaining);
                             }
                         }
                     }
                     other => {
                         drop(ls);
                         let mut lh = last_hint_cb.lock().unwrap();
-                        if now.duration_since(*lh) >= Duration::from_millis(500) {
+                        if now.duration_since(*lh) >= Duration::from_millis(450) {
                             *lh = now;
                             let info = match other {
                                 DetectResult::TooDark => AcquiredInfo::TOO_DARK,
                                 DetectResult::TooBright => AcquiredInfo::TOO_BRIGHT,
+                                DetectResult::TooBlurry => AcquiredInfo::TOO_MUCH_MOTION,
                                 DetectResult::TooSmall => AcquiredInfo::TOO_FAR,
                                 _ => AcquiredInfo::NOT_DETECTED,
                             };
@@ -270,23 +287,30 @@ impl ISession for FaceSession {
                         }
                     }
                 }
-            }),
-        );
+            })
+        });
 
         match cam_res {
             Ok(cam) => {
+                *ACTIVE_CAM.lock().unwrap() = Some(cam);
                 std::thread::spawn(move || {
-                    let _cam = cam; // keep CameraSession alive until done/cancelled/timeout
                     let start = Instant::now();
                     while !stop_bg.load(Ordering::Relaxed)
                         && !done.load(Ordering::Relaxed)
                         && start.elapsed() < Duration::from_secs(25)
                     {
-                        std::thread::sleep(Duration::from_millis(40));
+                        std::thread::sleep(Duration::from_millis(35));
                     }
                     let was_done = done.load(Ordering::SeqCst);
                     let was_cancelled = stop_bg.load(Ordering::SeqCst);
-                    drop(_cam);
+                    // Only drop ACTIVE_CAM if our stop flag is still the active one
+                    if let Ok(mut cam_g) = ACTIVE_CAM.lock() {
+                        if let Ok(st_g) = ACTIVE_STOP.lock() {
+                            if st_g.as_ref().map(|a| Arc::ptr_eq(a, &stop_bg)).unwrap_or(true) {
+                                cam_g.take();
+                            }
+                        }
+                    }
                     if !was_done {
                         if was_cancelled {
                             let _ = cb.onError(FaceError::CANCELED, 0);
@@ -308,62 +332,82 @@ impl ISession for FaceSession {
 
     fn authenticate(&self, operationId: i64) -> BinderResult<Strong<dyn ICancellationSignal>> {
         log_info(&format!("ISession::authenticate user={} op={operationId}", self.user_id));
-        let stop = self.cancel_previous();
-        let templates = load_templates(self.user_id);
-        if templates.is_empty() {
-            log_info("authenticate: no enrolled templates");
+        release_active_camera();
+        let stop = Arc::new(AtomicBool::new(false));
+        *ACTIVE_STOP.lock().unwrap() = Some(stop.clone());
+
+        let faces = load_all_faces(self.user_id);
+        if faces.is_empty() {
+            log_info("authenticate: no enrolled faces");
             let _ = self.cb.onError(FaceError::UNABLE_TO_PROCESS, 0);
             return Ok(BnCancellationSignal::new_binder(CancelSignal { stop }));
         }
-        let threshold = match_threshold(self.user_id);
+        let (hog_thr, geo_thr) = thresholds(self.user_id);
         let stop_bg = stop.clone();
         let cb = self.cb.clone();
         let matched = Arc::new(AtomicBool::new(false));
+        let streak = Arc::new(AtomicU32::new(0));
         let last_check = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
+        let faces_arc = Arc::new(faces);
 
-        let matched_cb = matched.clone();
-        let stop_cb = stop.clone();
-        let cb_frame = cb.clone();
-        let templates_arc = Arc::new(templates);
-
-        let cam_res = CameraSession::start(
-            None,
-            stop.clone(),
+        let cam_res = open_camera_with_retry(None, stop.clone(), || {
+            let matched_cb = matched.clone();
+            let streak_cb = streak.clone();
+            let stop_cb = stop.clone();
+            let cb_frame = cb.clone();
+            let faces_cb = faces_arc.clone();
+            let last_check_cb = last_check.clone();
             Box::new(move |frame| {
                 if matched_cb.load(Ordering::Relaxed) || stop_cb.load(Ordering::Relaxed) {
                     return;
                 }
                 let now = Instant::now();
-                let mut lc = last_check.lock().unwrap();
-                if now.duration_since(*lc) < Duration::from_millis(50) {
+                let mut lc = last_check_cb.lock().unwrap();
+                if now.duration_since(*lc) < Duration::from_millis(55) {
                     return;
                 }
                 *lc = now;
                 drop(lc);
 
-                if let DetectResult::Good(probe) = analyze_frame(frame) {
-                    let mut best = 0.0f32;
-                    for t in templates_arc.iter() {
-                        let s = cosine_similarity(&probe, t);
-                        if s > best {
-                            best = s;
+                match analyze_frame(frame) {
+                    DetectResult::Good(probe) => {
+                        let mut best_id = 0i32;
+                        let mut best_h = 0.0f32;
+                        let mut best_g = 0.0f32;
+                        for (fid, list) in faces_cb.iter() {
+                            for t in list {
+                                let (sh, sg) = similarity(&probe, t);
+                                if sh + sg > best_h + best_g {
+                                    best_h = sh;
+                                    best_g = sg;
+                                    best_id = *fid;
+                                }
+                            }
+                        }
+                        log_info(&format!(
+                            "auth face={best_id} hog={best_h:.3}({hog_thr:.2}) geo={best_g:.3}({geo_thr:.2})"
+                        ));
+                        if best_id > 0 && best_h >= hog_thr && best_g >= geo_thr {
+                            let s = streak_cb.fetch_add(1, Ordering::SeqCst) + 1;
+                            if s >= 2 && !matched_cb.swap(true, Ordering::SeqCst) {
+                                stop_cb.store(true, Ordering::SeqCst);
+                                let _ = cb_frame.onAuthenticationSucceeded(best_id, &empty_hat());
+                            }
+                        } else {
+                            streak_cb.store(0, Ordering::SeqCst);
                         }
                     }
-                    log_info(&format!("auth sim={best:.3} (thr={threshold:.2})"));
-                    if best >= threshold {
-                        if !matched_cb.swap(true, Ordering::SeqCst) {
-                            stop_cb.store(true, Ordering::SeqCst);
-                            let _ = cb_frame.onAuthenticationSucceeded(FACE_ID_DEFAULT, &empty_hat());
-                        }
+                    _ => {
+                        streak_cb.store(0, Ordering::SeqCst);
                     }
                 }
-            }),
-        );
+            })
+        });
 
         match cam_res {
             Ok(cam) => {
+                *ACTIVE_CAM.lock().unwrap() = Some(cam);
                 std::thread::spawn(move || {
-                    let _cam = cam;
                     let start = Instant::now();
                     while !stop_bg.load(Ordering::Relaxed)
                         && !matched.load(Ordering::Relaxed)
@@ -373,7 +417,13 @@ impl ISession for FaceSession {
                     }
                     let ok = matched.load(Ordering::SeqCst);
                     let cancelled = stop_bg.load(Ordering::SeqCst);
-                    drop(_cam);
+                    if let Ok(mut cam_g) = ACTIVE_CAM.lock() {
+                        if let Ok(st_g) = ACTIVE_STOP.lock() {
+                            if st_g.as_ref().map(|a| Arc::ptr_eq(a, &stop_bg)).unwrap_or(true) {
+                                cam_g.take();
+                            }
+                        }
+                    }
                     if !ok {
                         if cancelled {
                             let _ = cb.onError(FaceError::CANCELED, 0);
@@ -400,11 +450,7 @@ impl ISession for FaceSession {
     }
 
     fn enumerateEnrollments(&self) -> BinderResult<()> {
-        let ids: Vec<i32> = if has_enrollment(self.user_id) {
-            vec![FACE_ID_DEFAULT]
-        } else {
-            Vec::new()
-        };
+        let ids = list_enrolled_ids(self.user_id);
         log_info(&format!("ISession::enumerateEnrollments user={} -> {ids:?}", self.user_id));
         let _ = self.cb.onEnrollmentsEnumerated(&ids);
         Ok(())
@@ -412,7 +458,7 @@ impl ISession for FaceSession {
 
     fn removeEnrollments(&self, enrollmentIds: &[i32]) -> BinderResult<()> {
         log_info(&format!("ISession::removeEnrollments user={} ids={enrollmentIds:?}", self.user_id));
-        remove_enrollment(self.user_id);
+        remove_faces(self.user_id, enrollmentIds);
         let _ = self.cb.onEnrollmentsRemoved(enrollmentIds);
         Ok(())
     }
@@ -433,7 +479,7 @@ impl ISession for FaceSession {
     }
 
     fn getAuthenticatorId(&self) -> BinderResult<()> {
-        let id = if has_enrollment(self.user_id) { 1 } else { 0 };
+        let id = list_enrolled_ids(self.user_id).len() as i64;
         let _ = self.cb.onAuthenticatorIdRetrieved(id);
         Ok(())
     }
@@ -450,9 +496,7 @@ impl ISession for FaceSession {
 
     fn close(&self) -> BinderResult<()> {
         log_info(&format!("ISession::close user={}", self.user_id));
-        if let Some(prev) = self.active_stop.lock().unwrap().take() {
-            prev.store(true, Ordering::SeqCst);
-        }
+        release_active_camera();
         let _ = self.cb.onSessionClosed();
         Ok(())
     }
@@ -498,7 +542,7 @@ impl IFace for FaceHal {
             commonProps: CommonProps {
                 sensorId: 1,
                 sensorStrength: SensorStrength::CONVENIENCE,
-                maxEnrollmentsPerUser: 1,
+                maxEnrollmentsPerUser: MAX_FACES_PER_USER,
                 componentInfo: Vec::new(),
             },
             sensorType: FaceSensorType::RGB,
@@ -528,13 +572,12 @@ impl IFace for FaceHal {
         Ok(BnSession::new_binder(FaceSession {
             user_id: userId,
             cb: cb.clone(),
-            active_stop: Arc::new(Mutex::new(None)),
         }))
     }
 }
 
 fn main() {
-    log_info("Ck8nbFaceHal v2 starting (standalone license-free Camera2 NDK AIDL Face HAL)");
+    log_info("Ck8nbFaceHal v3 starting (multi-face, high-security, license-free AIDL Face HAL)");
     if let Err(e) = ProcessState::init_default() {
         log_err(&format!("binder init failed: {e:?}"));
         std::process::exit(1);
