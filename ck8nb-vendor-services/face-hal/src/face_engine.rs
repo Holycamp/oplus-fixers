@@ -23,7 +23,7 @@ const VERSION: u32 = 4;
 const DEFAULT_THRESHOLD: f32 = 0.42;
 const MIN_LAPLACIAN_VAR: f32 = 22.0;
 
-type SfacePlan = SimplePlan<TypedFact, Box<dyn TypedOp>, Graph<TypedFact, Box<dyn TypedOp>>>;
+type SfacePlan = TypedRunnableModel<TypedModel>;
 static SFACE_MODEL: OnceLock<Option<Mutex<SfacePlan>>> = OnceLock::new();
 
 pub fn init_neural_model() -> bool {
