@@ -1,11 +1,11 @@
 // IDisplayPanelFeature V1 HAL for Tecno CK8nB (Transsion NT37703 DSI video-mode panel, MTK).
-// Preserves full rsbinder bindings, gfpatch (in-memory libgf_hal.so patch), Panoramic/Full-Screen AOD
-// (ID 217=15, ID 193=1), and ultra-fast screen-on + screen-off/AOD FOD timing:
-//   - Pre-creates /dev/uinput wakeup device at HAL boot (0ms first-tap penalty).
-//   - Triggers HBM immediately on kernel `panel_doze_disable end` / `lcm_setbacklight_cmdq level =`
-//     instead of waiting for touch TRAN_ACTIVE_MODE + 20ms (~45-50ms faster screen-off FOD).
-//   - Tightens `FULL_HBM_SET` uevent to 10ms (1+ frame at 120Hz) with 45ms backup retry.
-//   - Fast 12ms HBM retry if `skip set hbm node` is hit 1 frame early (with uinput wake fallback).
+// Native ColorOS Black-Screen SOFOD + Ultra-Fast FOD + Full-Screen Panoramic AOD:
+//   - On screen-off `fod finger down`, writes Oplus FOD_DOWN (14) to `/dev/.ck8nb_fod_event`
+//     and injects KEY_F4 (62) so ColorOS's native OnScreenFingerprintUiMech wakes the panel
+//     behind a black FOD dimlayer WITHOUT waking the lockscreen.
+//   - Keeps KEY_WAKEUP (143) strictly as a 130ms safety fallback if the panel hasn't exited DOZE.
+//   - Fires HBM 4ms after `panel_doze_disable end` / `lcm_setbacklight_cmdq level =` and sends
+//     `FULL_HBM_SET` uevent 10ms later (with 45ms backup pulse).
 mod bindings;
 mod fod_wake;
 mod gfpatch;
@@ -15,6 +15,7 @@ use rsbinder::{hub, BinderResult, Interface, ProcessState};
 use bindings::{BnDisplayPanelFeature, IDisplayPanelFeature};
 
 const HBM_NODE: &str = "/sys/kernel/tran_display/lcm_hbm_state";
+const FOD_EVENT_FILE: &str = "/dev/.ck8nb_fod_event";
 
 fn hbm(on: bool) {
     let v = if on { "1" } else { "0" };
@@ -22,6 +23,19 @@ fn hbm(on: bool) {
         Ok(_) => logging::info(&format!("hbm {v} written")),
         Err(e) => logging::error(&format!("hbm {v} write failed: {e}")),
     }
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn post_fod_gesture(gesture_id: u32) {
+    let payload = format!("{gesture_id},{}", unix_ms());
+    let _ = std::fs::write(FOD_EVENT_FILE, payload);
+    let _ = fod_wake::inject_f4();
 }
 
 const ARM_MS: u64 = 60_000;
@@ -52,10 +66,8 @@ impl Interface for Dpf {}
 impl IDisplayPanelFeature for Dpf {
     fn getDisplayPanelFeatureValue(&self, id: i32, values: &mut Vec<i32>) -> BinderResult<i32> {
         let reply = match id {
-            // GetDisplayLongruiAOD: 15 (0b1111) = Panoramic/Full-Screen + All-Day + Scheduled + Keep-on-entry.
-            217 => 15,
-            // GetDisplayPanelVideo: 1 = DSI video-mode panel (nt37703_fhdp_dsi_vdo).
-            193 => 1,
+            217 => 15, // GetDisplayLongruiAOD: Panoramic/Full-Screen + All-Day + Scheduled
+            193 => 1,  // GetDisplayPanelVideo: DSI video-mode panel
             _ => 0,
         };
         logging::info(&format!("get id={id} len={} -> [{reply}]", values.len()));
@@ -74,7 +86,6 @@ impl IDisplayPanelFeature for Dpf {
         logging::info(&format!("set id={id} values={values:?}"));
         let v0 = values.first().copied().unwrap_or(0);
         match id {
-            // 22 = DimlayHBM, 23 = DimlayerBLEN: ColorOS FOD overlay shown/hidden
             22 | 23 => {
                 if v0 != 0 {
                     FOD_SHOWN.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -86,7 +97,6 @@ impl IDisplayPanelFeature for Dpf {
                     logging::info(&format!("fod disarmed (id={id} off)"));
                 }
             }
-            // 28 = FPPress: direct FOD finger press/release hint from ColorOS
             28 => {
                 if v0 != 0 {
                     FOD_SHOWN.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -136,12 +146,10 @@ fn send_full_hbm_uevent() {
 
 fn announce_hbm() {
     std::thread::spawn(|| {
-        // 10ms (>1 frame at 120Hz) after synchronous DSI HBM cmdq is enough for peak brightness
         std::thread::sleep(std::time::Duration::from_millis(10));
         if DOWN.load(std::sync::atomic::Ordering::SeqCst) {
             send_full_hbm_uevent();
         }
-        // Backup pulse if Goodix wasn't ready on the first frame
         std::thread::sleep(std::time::Duration::from_millis(45));
         if DOWN.load(std::sync::atomic::Ordering::SeqCst) {
             send_full_hbm_uevent();
@@ -170,17 +178,29 @@ fn trigger_hbm_now() {
     }
 }
 
-fn start_panel_wake(reason: &'static str) {
+fn start_native_sofod_wake(reason: &'static str) {
     use std::sync::atomic::Ordering;
     if !WAKE_PENDING.swap(true, Ordering::SeqCst) {
         LAST_WAKE_MS.store(now_ms(), Ordering::SeqCst);
         logging::info(reason);
         std::thread::spawn(|| {
-            fod_wake::inject_wakeup();
-            // Safety fallback if neither panel_doze_disable end nor TRAN_ACTIVE_MODE fires
-            std::thread::sleep(std::time::Duration::from_millis(180));
-            if WAKE_PENDING.swap(false, Ordering::SeqCst) {
-                trigger_hbm_now();
+            // Step 1: Try ColorOS native Screen-Off FOD (nGesture=14 via KEY_F4) — zero lockscreen wake!
+            post_fod_gesture(14);
+            // Wait up to 130ms for ColorOS's OnScreenFingerprintUiMech to pull panel out of DOZE.
+            for _ in 0..26 {
+                if !WAKE_PENDING.load(Ordering::SeqCst) || !DOWN.load(Ordering::SeqCst) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            // Step 2: Safety fallback if ColorOS didn't wake the panel from FOD_DOWN alone.
+            if WAKE_PENDING.load(Ordering::SeqCst) && DOWN.load(Ordering::SeqCst) {
+                logging::info("native FOD_DOWN did not exit DOZE in 130ms -> fallback KEY_WAKEUP");
+                fod_wake::inject_wakeup();
+                std::thread::sleep(std::time::Duration::from_millis(160));
+                if WAKE_PENDING.swap(false, Ordering::SeqCst) {
+                    trigger_hbm_now();
+                }
             }
         });
     }
@@ -199,7 +219,7 @@ fn fod_watch() {
             }
         };
         unsafe { lseek_end(&f) };
-        logging::info("fod watch running (kmsg, ultra-fast)");
+        logging::info("fod watch running (kmsg, native SOFOD)");
         let mut buf = vec![0u8; 8192];
         loop {
             match f.read(&mut buf) {
@@ -210,7 +230,6 @@ fn fod_watch() {
                         Some(i) => &rec[i + 1..],
                         None => rec,
                     };
-                    // Fast reject: ignore the high-rate gesture_data_write flood and unrelated lines.
                     if msg.len() < 12 || contains_bytes(msg, b"gesture_data_write") {
                         continue;
                     }
@@ -223,7 +242,6 @@ fn fod_watch() {
                         continue;
                     }
 
-                    // Instant HBM as soon as panel exits DOZE or sets active backlight during a wake.
                     if is_panel_ready && WAKE_PENDING.swap(false, Ordering::SeqCst) {
                         logging::info("panel active -> firing immediate HBM");
                         std::thread::spawn(|| {
@@ -237,7 +255,7 @@ fn fod_watch() {
                         if DOWN.load(Ordering::SeqCst) {
                             let since_wake = now_ms().saturating_sub(LAST_WAKE_MS.load(Ordering::SeqCst));
                             if since_wake > 250 && !WAKE_PENDING.load(Ordering::SeqCst) {
-                                start_panel_wake("hbm skipped by sleeping/AOD panel -> waking panel via uinput");
+                                start_native_sofod_wake("hbm skipped by sleeping/AOD panel -> native FOD_DOWN");
                             } else if !WAKE_PENDING.load(Ordering::SeqCst)
                                 && !RETRY_PENDING.swap(true, Ordering::SeqCst)
                             {
@@ -268,7 +286,6 @@ fn fod_watch() {
                             SCREEN_OFF.store(off, Ordering::SeqCst);
                             if !off {
                                 arm();
-                                // Fallback: if panel_doze_disable end wasn't logged, fire HBM right on TRAN_ACTIVE_MODE
                                 if WAKE_PENDING.swap(false, Ordering::SeqCst) {
                                     std::thread::spawn(|| {
                                         std::thread::sleep(std::time::Duration::from_millis(4));
@@ -284,7 +301,7 @@ fn fod_watch() {
                         if SCREEN_OFF.load(Ordering::SeqCst) {
                             DOWN.store(true, Ordering::SeqCst);
                             arm();
-                            start_panel_wake("fod finger down while screen off -> waking panel via uinput");
+                            start_native_sofod_wake("fod finger down while screen off -> native FOD_DOWN (KEY_F4)");
                         } else if WAKE_PENDING.load(Ordering::SeqCst) {
                             DOWN.store(true, Ordering::SeqCst);
                         } else if armed() {
@@ -296,9 +313,12 @@ fn fod_watch() {
                         }
                     } else if is_fod && contains_bytes(msg, b"fod finger up") {
                         DOWN.store(false, Ordering::SeqCst);
-                        WAKE_PENDING.store(false, Ordering::SeqCst);
+                        let was_waking = WAKE_PENDING.swap(false, Ordering::SeqCst);
                         if LIT.swap(false, Ordering::SeqCst) {
                             hbm(false);
+                        }
+                        if SCREEN_OFF.load(Ordering::SeqCst) || was_waking {
+                            post_fod_gesture(15); // Oplus FOD_UP
                         }
                     }
                 }
