@@ -1,14 +1,14 @@
 // IDisplayPanelFeature V1 HAL for Tecno CK8nB (Transsion NT37703 DSI video-mode panel, MTK).
-// Xia-Speed FOD + SOFOD + Panoramic All-Day AOD:
-//   1. Fingerprint Delegation (from Xia v7@1.2): returns StatusCode::UnknownTransaction for FOD
-//      feature IDs (22/0x16 DimlayHBM, 23/0x17 DimlayerBLEN, 28/0x1c FPPress, 179, 211/0xd3 FP_TYPE)
-//      so ColorOS delegates directly to MediaTek SurfaceFlinger's native `NOTIFY_DISP_FINGER_LAYER`
-//      (transact 20004) — faster HBM/FOD layer transitions with zero flicker.
-//   2. Zero-delay SOFOD wake: removes the 130ms KEY_F4 wait and writes HBM inline on the kmsg
-//      thread the exact millisecond `panel_doze_disable end` / `lcm_setbacklight_cmdq level =` hits.
-//   3. Dual screen-on trigger: fires HBM immediately on whichever arrives first (`id=28` FPPress
-//      or kernel `fod finger down`), with `FULL_HBM_SET` uevent at 6ms + 30ms backup pulse.
-//   4. Preserves Panoramic/Full-Screen All-Day AOD (ID 217 = 15, ID 193 = 1) + gfpatch.
+// Direct Evdev Zero-Latency FOD + Xia SurfaceFlinger Delegation + Panoramic All-Day AOD:
+//   1. Direct `/dev/input/eventN` (`mtk-tpd`) watcher for `EV_KEY 0x00c3 (195) DOWN/UP`:
+//      fires HBM (screen-on) or KEY_WAKEUP (screen-off) ~15-20ms BEFORE `/dev/kmsg` flushes.
+//   2. Xia v7@1.2 Fingerprint Delegation: returns `StatusCode::UnknownTransaction` for FOD
+//      feature IDs (22, 23, 28, 179, 211) so ColorOS uses MediaTek SurfaceFlinger's native
+//      `NOTIFY_DISP_FINGER_LAYER` (transact 20004).
+//   3. Pre-opened Netlink uevent socket + calibrated 12ms `FULL_HBM_SET` pulse (1.5 frames at
+//      120Hz so Goodix succeeds on its very first optical capture instead of retrying a dim frame),
+//      plus a 28ms backup pulse.
+//   4. Inline HBM on `panel_doze_disable end` / `lcm_setbacklight_cmdq level =` (0ms extra sleep).
 mod bindings;
 mod fod_wake;
 mod gfpatch;
@@ -16,35 +16,62 @@ mod logging;
 
 use rsbinder::{hub, BinderResult, Interface, ProcessState, StatusCode};
 use bindings::{BnDisplayPanelFeature, IDisplayPanelFeature};
+use std::io::Read;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 
 const HBM_NODE: &str = "/sys/kernel/tran_display/lcm_hbm_state";
+const KEY_FOD_TRAN: u16 = 195; // 0x00c3 emitted by FocalTech mtk-tpd on FOD down/up
+const EV_KEY: u16 = 0x01;
+
+#[repr(C)]
+struct InputEvent {
+    tv_sec: libc::c_long,
+    tv_usec: libc::c_long,
+    ev_type: u16,
+    code: u16,
+    value: i32,
+}
+
+static UEVENT_FD: AtomicI32 = AtomicI32::new(-1);
+
+fn init_uevent_socket() {
+    unsafe {
+        let fd = libc::socket(libc::AF_NETLINK, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 15);
+        if fd >= 0 {
+            UEVENT_FD.store(fd, Ordering::SeqCst);
+        }
+    }
+}
 
 fn hbm(on: bool) {
     let v = if on { "1" } else { "0" };
-    match std::fs::write(HBM_NODE, v) {
-        Ok(_) => logging::info(&format!("hbm {v} written")),
-        Err(e) => logging::error(&format!("hbm {v} write failed: {e}")),
+    if let Err(e) = std::fs::write(HBM_NODE, v) {
+        logging::error(&format!("hbm {v} write failed: {e}"));
     }
 }
 
 const ARM_MS: u64 = 60_000;
-static SCREEN_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static FOD_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static ARMED_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SCREEN_OFF: AtomicBool = AtomicBool::new(false);
+static FOD_SHOWN: AtomicBool = AtomicBool::new(false);
+static ARMED_UNTIL: AtomicU64 = AtomicU64::new(0);
+static DOWN: AtomicBool = AtomicBool::new(false);
+static LIT: AtomicBool = AtomicBool::new(false);
+static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
+static RETRY_PENDING: AtomicBool = AtomicBool::new(false);
+static LAST_WAKE_MS: AtomicU64 = AtomicU64::new(0);
 
 fn now_ms() -> u64 {
     static BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     BASE.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
 }
 fn arm() {
-    ARMED_UNTIL.store(now_ms() + ARM_MS, std::sync::atomic::Ordering::SeqCst);
+    ARMED_UNTIL.store(now_ms() + ARM_MS, Ordering::SeqCst);
 }
 fn disarm() {
-    ARMED_UNTIL.store(0, std::sync::atomic::Ordering::SeqCst);
+    ARMED_UNTIL.store(0, Ordering::SeqCst);
 }
 fn armed() -> bool {
-    FOD_SHOWN.load(std::sync::atomic::Ordering::SeqCst)
-        || now_ms() < ARMED_UNTIL.load(std::sync::atomic::Ordering::SeqCst)
+    FOD_SHOWN.load(Ordering::SeqCst) || now_ms() < ARMED_UNTIL.load(Ordering::SeqCst)
 }
 
 const SERVICE_NAME: &str = "vendor.oplus.hardware.displaypanelfeature.IDisplayPanelFeature/default";
@@ -54,15 +81,12 @@ impl Interface for Dpf {}
 
 impl IDisplayPanelFeature for Dpf {
     fn getDisplayPanelFeatureValue(&self, id: i32, values: &mut Vec<i32>) -> BinderResult<i32> {
-        // Delegate optical FOD feature queries to MediaTek SurfaceFlinger native fallback (transact 20004).
         if matches!(id, 22 | 23 | 28 | 179 | 211) {
             return Err(StatusCode::UnknownTransaction.into());
         }
         let reply = match id {
-            // GetDisplayLongruiAOD: 15 (0b1111) = Panoramic/Full-Screen + All-Day + Scheduled + smooth.
-            217 => 15,
-            // GetDisplayPanelVideo: 1 = DSI video-mode panel (nt37703_fhdp_dsi_vdo).
-            193 => 1,
+            217 => 15, // GetDisplayLongruiAOD: Panoramic/Full-Screen + All-Day + Scheduled + smooth
+            193 => 1,  // GetDisplayPanelVideo: DSI video-mode panel
             _ => 0,
         };
         if values.is_empty() {
@@ -79,25 +103,22 @@ impl IDisplayPanelFeature for Dpf {
     fn setDisplayPanelFeatureValue(&self, id: i32, values: &[i32]) -> BinderResult<i32> {
         let v0 = values.first().copied().unwrap_or(0);
         match id {
-            // Track FOD armed state internally, then return UnknownTransaction so ColorOS uses
-            // SurfaceFlinger's native MediaTek NOTIFY_DISP_FINGER_LAYER (transact 20004).
             22 | 23 => {
                 if v0 != 0 {
-                    FOD_SHOWN.store(true, std::sync::atomic::Ordering::SeqCst);
+                    FOD_SHOWN.store(true, Ordering::SeqCst);
                     arm();
                 } else {
-                    FOD_SHOWN.store(false, std::sync::atomic::Ordering::SeqCst);
+                    FOD_SHOWN.store(false, Ordering::SeqCst);
                     disarm();
                 }
                 return Err(StatusCode::UnknownTransaction.into());
             }
             28 => {
                 if v0 != 0 {
-                    FOD_SHOWN.store(true, std::sync::atomic::Ordering::SeqCst);
+                    FOD_SHOWN.store(true, Ordering::SeqCst);
                     arm();
-                    // Race-free screen-on boost: if screen is on, fire HBM immediately on FPPress
-                    if !SCREEN_OFF.load(std::sync::atomic::Ordering::SeqCst) {
-                        DOWN.store(true, std::sync::atomic::Ordering::SeqCst);
+                    if !SCREEN_OFF.load(Ordering::SeqCst) {
+                        DOWN.store(true, Ordering::SeqCst);
                         trigger_hbm_now();
                     }
                 }
@@ -119,9 +140,13 @@ impl IDisplayPanelFeature for Dpf {
 
 fn send_full_hbm_uevent() {
     unsafe {
-        let fd = libc::socket(libc::AF_NETLINK, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 15);
-        if fd < 0 {
-            return;
+        let mut fd = UEVENT_FD.load(Ordering::Relaxed);
+        let temp = fd < 0;
+        if temp {
+            fd = libc::socket(libc::AF_NETLINK, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 15);
+            if fd < 0 {
+                return;
+            }
         }
         let mut addr: libc::sockaddr_nl = std::mem::zeroed();
         addr.nl_family = libc::AF_NETLINK as u16;
@@ -136,30 +161,27 @@ fn send_full_hbm_uevent() {
             &addr as *const libc::sockaddr_nl as *const libc::sockaddr,
             std::mem::size_of::<libc::sockaddr_nl>() as u32,
         );
-        libc::close(fd);
+        if temp {
+            libc::close(fd);
+        }
     }
 }
 
 fn announce_hbm() {
     std::thread::spawn(|| {
-        // 6ms after synchronous kernel HBM cmdq is enough for 120Hz OLED peak brightness
-        std::thread::sleep(std::time::Duration::from_millis(6));
-        if DOWN.load(std::sync::atomic::Ordering::SeqCst) {
+        // 12ms (~1.5 frames at 120Hz) ensures full OLED HBM peak brightness so Goodix's very first
+        // capture succeeds instead of failing on a dim frame and retrying (+150ms penalty).
+        std::thread::sleep(std::time::Duration::from_millis(12));
+        if DOWN.load(Ordering::SeqCst) {
             send_full_hbm_uevent();
         }
-        // Fast backup pulse if Goodix wasn't ready on the first frame
-        std::thread::sleep(std::time::Duration::from_millis(30));
-        if DOWN.load(std::sync::atomic::Ordering::SeqCst) {
+        // Fast backup pulse if Goodix wasn't ready yet
+        std::thread::sleep(std::time::Duration::from_millis(28));
+        if DOWN.load(Ordering::SeqCst) {
             send_full_hbm_uevent();
         }
     });
 }
-
-static DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static LIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static WAKE_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static RETRY_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static LAST_WAKE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[inline]
 fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
@@ -171,14 +193,12 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 
 #[inline]
 fn trigger_hbm_now() {
-    use std::sync::atomic::Ordering;
     if DOWN.load(Ordering::SeqCst) && !LIT.swap(true, Ordering::SeqCst) {
         hbm(true);
     }
 }
 
 fn start_panel_wake() {
-    use std::sync::atomic::Ordering;
     if !WAKE_PENDING.swap(true, Ordering::SeqCst) {
         LAST_WAKE_MS.store(now_ms(), Ordering::SeqCst);
         fod_wake::inject_wakeup();
@@ -191,9 +211,88 @@ fn start_panel_wake() {
     }
 }
 
+fn handle_fod_down() {
+    if SCREEN_OFF.load(Ordering::SeqCst) {
+        DOWN.store(true, Ordering::SeqCst);
+        arm();
+        start_panel_wake();
+    } else if WAKE_PENDING.load(Ordering::SeqCst) {
+        DOWN.store(true, Ordering::SeqCst);
+    } else if armed() {
+        DOWN.store(true, Ordering::SeqCst);
+        arm();
+        trigger_hbm_now();
+    }
+}
+
+fn handle_fod_up() {
+    DOWN.store(false, Ordering::SeqCst);
+    WAKE_PENDING.store(false, Ordering::SeqCst);
+    if LIT.swap(false, Ordering::SeqCst) {
+        hbm(false);
+    }
+}
+
+fn find_touch_evdev() -> String {
+    for i in 0..16 {
+        let name_path = format!("/sys/class/input/event{i}/device/name");
+        if let Ok(name) = std::fs::read_to_string(&name_path) {
+            let n = name.trim();
+            if n.contains("mtk-tpd") || n.contains("fts") || n.contains("touch") {
+                return format!("/dev/input/event{i}");
+            }
+        }
+    }
+    "/dev/input/event3".to_string()
+}
+
+/// Direct touch evdev listener: catches FocalTech `EV_KEY 0x00c3 (195)` DOWN/UP directly from
+/// `/dev/input/eventN` (~15-20ms earlier than `/dev/kmsg` `fod finger down`).
+fn evdev_fod_watch() {
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, -10);
+    }
+    let ev_size = std::mem::size_of::<InputEvent>();
+    loop {
+        let path = find_touch_evdev();
+        let mut f = match std::fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) => {
+                logging::error(&format!("evdev open {path} failed: {e}"));
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                continue;
+            }
+        };
+        logging::info(&format!("evdev FOD watch running on {path} (KEY 195)"));
+        let mut buf = vec![0u8; ev_size * 16];
+        loop {
+            match f.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let count = n / ev_size;
+                    for i in 0..count {
+                        let ev = unsafe {
+                            std::ptr::read_unaligned(
+                                buf.as_ptr().add(i * ev_size) as *const InputEvent
+                            )
+                        };
+                        if ev.ev_type == EV_KEY && ev.code == KEY_FOD_TRAN {
+                            if ev.value == 1 {
+                                handle_fod_down();
+                            } else if ev.value == 0 {
+                                handle_fod_up();
+                            }
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+}
+
 fn fod_watch() {
-    use std::sync::atomic::Ordering;
-    use std::io::Read;
     loop {
         let mut f = match std::fs::File::open("/dev/kmsg") {
             Ok(f) => f,
@@ -204,7 +303,7 @@ fn fod_watch() {
             }
         };
         unsafe { lseek_end(&f) };
-        logging::info("fod watch running (kmsg, xia-speed)");
+        logging::info("fod watch running (kmsg + evdev)");
         let mut buf = vec![0u8; 8192];
         loop {
             match f.read(&mut buf) {
@@ -227,7 +326,6 @@ fn fod_watch() {
                         continue;
                     }
 
-                    // Zero-delay inline HBM the instant the panel exits DOZE or lights backlight.
                     if is_panel_ready && WAKE_PENDING.swap(false, Ordering::SeqCst) {
                         trigger_hbm_now();
                     }
@@ -276,23 +374,9 @@ fn fod_watch() {
                     }
 
                     if is_fod && contains_bytes(msg, b"fod finger down") {
-                        if SCREEN_OFF.load(Ordering::SeqCst) {
-                            DOWN.store(true, Ordering::SeqCst);
-                            arm();
-                            start_panel_wake();
-                        } else if WAKE_PENDING.load(Ordering::SeqCst) {
-                            DOWN.store(true, Ordering::SeqCst);
-                        } else if armed() {
-                            DOWN.store(true, Ordering::SeqCst);
-                            arm();
-                            trigger_hbm_now();
-                        }
+                        handle_fod_down();
                     } else if is_fod && contains_bytes(msg, b"fod finger up") {
-                        DOWN.store(false, Ordering::SeqCst);
-                        WAKE_PENDING.store(false, Ordering::SeqCst);
-                        if LIT.swap(false, Ordering::SeqCst) {
-                            hbm(false);
-                        }
+                        handle_fod_up();
                     }
                 }
                 Err(e) if e.raw_os_error() == Some(32) => continue,
@@ -317,12 +401,14 @@ unsafe fn lseek_end(f: &std::fs::File) {
 fn main() {
     logging::init();
     logging::init_rsbinder_logger();
+    init_uevent_socket();
     if let Err(e) = ProcessState::init_default() {
         logging::error(&format!("binder init failed: {e:?}"));
         std::process::exit(1);
     }
     std::thread::spawn(fod_wake::init);
     std::thread::spawn(gfpatch::run);
+    std::thread::spawn(evdev_fod_watch);
     std::thread::spawn(fod_watch);
     ProcessState::start_thread_pool();
     let binder = BnDisplayPanelFeature::new_binder(Dpf);

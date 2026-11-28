@@ -1,10 +1,11 @@
 // IOplusTouch V2 HAL for Transsion tran_touch / FocalTech (Tecno CK8nB).
-// 100% Event-Driven (zero background threads, zero kernel log polling, zero 5s timer):
-// - Checks `/dev/.ck8nb_fod_event` from dpf-hal first for native ColorOS Screen-Off FOD
-//   (`14` = FOD_DOWN, `15` = FOD_UP at sensor location 540:2137).
-// - Otherwise reads fts_gesture_buf directly on-demand when ColorOS queries flag=2.
-// - Maps V (0x76/0x54) -> 2 (Flashlight), Λ (0x5e/0x55) -> 3, O/C (0x6f/0x30/0x63/0x34) -> 6,
-//   M (0x6d/0x32) -> 12, W (0x77/0x31) -> 13, Double-Tap (0xcc/0x24) -> 1.
+// 100% Event-Driven & I2C-Safe (fixes DT2W & screen-off drawing gesture instability):
+// - Idempotent gesture arming: checks `/proc/gesture_state` before writing `/proc/gesture_function`
+//   so ColorOS's screen-on/off flag21 writes never hammer FocalTech with 13 redundant I2C writes
+//   while the touch IC is entering gesture sleep.
+// - Reads `fts_gesture_buf` directly on-demand when ColorOS queries flag=2.
+// - Maps Double-Tap (0xcc/0x24) -> 1, V (0x76/0x54) -> 2, Λ (0x5e/0x55) -> 3,
+//   O/C (0x6f/0x30/0x63/0x34) -> 6, M (0x6d/0x32) -> 12, W (0x77/0x31) -> 13.
 mod bindings;
 mod logging;
 
@@ -17,7 +18,6 @@ use bindings::{BnOplusTouch, IOplusTouch, IOplusTouchEventCallback, OplusTouchIn
 const SERVICE_NAME: &str = "vendor.oplus.hardware.touch.IOplusTouch/default";
 const GESTURE_FN: &str = "/proc/gesture_function";
 const GESTURE_STATE: &str = "/proc/gesture_state";
-const FOD_EVENT_FILE: &str = "/dev/.ck8nb_fod_event";
 
 const NODE_DOUBLE_TAP: i32 = 1;
 const NODE_DOUBLE_TAP_INDEP: i32 = 21;
@@ -28,47 +28,18 @@ static DT2W: AtomicBool = AtomicBool::new(true);
 
 const NODE_GESTURE_INFO: i32 = 2;
 const DOUBLE_TAP_INFO: &str = "1,0:0,0:0,0:0,0:0,0:0,0:0,0";
-// Exact CK8nB optical sensor location from persist.vendor.fingerprint.optical.sensorlocation = 540::2137
-const FOD_DOWN_INFO: &str = "14,540:2137,540:2137,540:2137,540:2137,540:2137,540:2137,0";
-const FOD_UP_INFO: &str = "15,540:2137,540:2137,540:2137,540:2137,540:2137,540:2137,0";
 
-fn unix_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-fn take_pending_fod_gesture() -> Option<String> {
-    let raw = fs::read_to_string(FOD_EVENT_FILE).ok()?;
-    let _ = fs::remove_file(FOD_EVENT_FILE);
-    let mut parts = raw.trim().split(',');
-    let gid: u32 = parts.next()?.parse().ok()?;
-    let ts: u64 = parts.next()?.parse().ok()?;
-    if unix_ms().saturating_sub(ts) > 400 {
-        return None;
-    }
-    match gid {
-        14 => Some(FOD_DOWN_INFO.to_string()),
-        15 => Some(FOD_UP_INFO.to_string()),
-        _ => None,
-    }
-}
-
-/// Maps kernel ASCII hex codes (g_gtp_gesture=0x..) and FocalTech Gesture IDs -> ColorOS nGesture:
-/// 1 = Double-Tap, 2 = V (Flashlight), 3 = Λ/^ (Calculator), 4 = <, 5 = >,
-/// 6 = O (Camera), 7 = || (Music Play/Pause), 12 = M, 13 = W.
 fn gesture_type(code: u32) -> Option<u32> {
     match code {
-        0xcc | 0x24 => Some(1),         // Double-Tap
-        0x76 | 0x54 => Some(2),         // V -> UpVee (Flashlight)
-        0x5e | 0x55 => Some(3),         // Λ / ^ -> DownVee (Calculator)
-        0x3c => Some(4),                // < -> Previous track
-        0x3e => Some(5),                // > -> Next track
+        0xcc | 0x24 => Some(1),               // Double-Tap
+        0x76 | 0x54 => Some(2),               // V -> UpVee (Flashlight)
+        0x5e | 0x55 => Some(3),               // Λ / ^ -> DownVee
+        0x3c => Some(4),                      // <
+        0x3e => Some(5),                      // >
         0x6f | 0x30 | 0x63 | 0x34 => Some(6), // O (and open-circle C) -> Circle (Camera)
-        0x22 | 0x7c => Some(7),         // || -> Play/Pause
-        0x6d | 0x32 => Some(12),        // M
-        0x77 | 0x31 => Some(13),        // W
+        0x22 | 0x7c => Some(7),               // ||
+        0x6d | 0x32 => Some(12),              // M
+        0x77 | 0x31 => Some(13),              // W
         _ => None,
     }
 }
@@ -134,7 +105,7 @@ fn read_direct_fts_gesture() -> Option<String> {
                 v.parse::<u32>().ok()?
             };
             let Some(mapped) = gesture_type(raw) else {
-                logging::info(&format!("fts_gesture_buf unknown ID={raw} (0x{raw:x})"));
+                logging::info(&format!("fts_gesture_buf ignored ID={raw} (0x{raw:x})"));
                 return None;
             };
             if mapped == 1 {
@@ -150,10 +121,6 @@ fn read_direct_fts_gesture() -> Option<String> {
 }
 
 fn gesture_info() -> String {
-    if let Some(fod) = take_pending_fod_gesture() {
-        logging::info(&format!("flag2 (native SOFOD) -> {fod}"));
-        return fod;
-    }
     if let Some(direct) = read_direct_fts_gesture() {
         logging::info(&format!("flag2 (direct fts_buf) -> {direct}"));
         return direct;
@@ -161,31 +128,8 @@ fn gesture_info() -> String {
     DOUBLE_TAP_INFO.to_string()
 }
 
-// Enable ONLY the gestures ColorOS actually uses; explicitly disable e0/c0/z0/s0
-// so FocalTech doesn't misclassify slightly open O circles as C (0x63/52).
 const GESTURES_ON: [&str; 9] = ["al", "cc", "fp", "5e", "3e", "o0", "v0", "w0", "m0"];
 const GESTURES_OFF: [&str; 4] = ["e0", "c0", "z0", "s0"];
-
-fn enable_gestures(first: bool) {
-    for g in GESTURES_OFF {
-        let _ = fs::write(GESTURE_FN, format!("{g}0"));
-    }
-    for g in GESTURES_ON {
-        let cmd = format!("{g}1");
-        match fs::write(GESTURE_FN, &cmd) {
-            Ok(_) => {
-                if first {
-                    logging::info(&format!("enabled gesture {g}"));
-                }
-            }
-            Err(e) => {
-                if first {
-                    logging::error(&format!("enable gesture {g} failed: {e}"));
-                }
-            }
-        }
-    }
-}
 
 fn read_node(path: &str) -> String {
     let raw = read_sysfs_libc(path);
@@ -200,14 +144,39 @@ fn state() -> String {
     read_node(GESTURE_STATE)
 }
 
-fn write_node(path: &str, v: &str) -> bool {
-    match fs::write(path, v) {
-        Ok(_) => true,
-        Err(e) => {
-            logging::error(&format!("write {path} <- {v:?} failed: {e}"));
-            false
+/// Checks whether a specific gesture key (e.g. "cc") currently has value `want` ("1" or "0")
+/// in `/proc/gesture_state` (formatted like `al : 1 | cc : 1 | ...`).
+fn state_matches(cur_state: &str, key: &str, want: &str) -> bool {
+    let needle = format!("{key} : {want}");
+    cur_state.contains(&needle)
+}
+
+/// Idempotent gesture programmer: only writes `/proc/gesture_function` for entries that are NOT
+/// already in the desired state. Prevents 13 redundant I2C writes on every screen-off/on cycle.
+fn ensure_gestures(force: bool) -> bool {
+    let cur = state();
+    let mut changed = 0usize;
+    for g in GESTURES_OFF {
+        if force || !state_matches(&cur, g, "0") {
+            let _ = fs::write(GESTURE_FN, format!("{g}0"));
+            changed += 1;
         }
     }
+    for g in GESTURES_ON {
+        if force || !state_matches(&cur, g, "1") {
+            if let Err(e) = fs::write(GESTURE_FN, format!("{g}1")) {
+                if force {
+                    logging::error(&format!("enable gesture {g} failed: {e}"));
+                }
+            } else {
+                changed += 1;
+            }
+        }
+    }
+    if force || changed > 0 {
+        logging::info(&format!("ensure_gestures(force={force}) updated {changed} flags"));
+    }
+    true
 }
 
 fn set_double_tap(on: bool) -> bool {
@@ -215,8 +184,7 @@ fn set_double_tap(on: bool) -> bool {
         logging::info("double tap OFF requested -> ignored, keeping gestures armed");
     }
     DT2W.store(true, Ordering::Relaxed);
-    enable_gestures(false);
-    write_node(GESTURE_FN, "cc1")
+    ensure_gestures(false)
 }
 
 struct TouchHal;
@@ -245,7 +213,7 @@ impl IOplusTouch for TouchHal {
         Ok(v)
     }
 
-    fn touchWriteNodeFile(&self, d: i32, flag: i32, info: &str) -> BinderResult<i32> {
+    fn touchWriteNodeFile(&self, _d: i32, flag: i32, info: &str) -> BinderResult<i32> {
         match flag {
             NODE_DOUBLE_TAP => {
                 let on = info.trim() != "0";
@@ -253,8 +221,7 @@ impl IOplusTouch for TouchHal {
             }
             NODE_DOUBLE_TAP_INDEP => {
                 let mask: i64 = info.trim().parse().unwrap_or(0);
-                let ok = set_double_tap(mask & 1 != 0);
-                logging::info(&format!("flag21 mask={mask:#x} -> dt2w={} ok={ok} state=[{}]", mask & 1 != 0, state()));
+                let _ = set_double_tap(mask & 1 != 0);
                 Ok(0)
             }
             _ => Ok(0),
@@ -288,13 +255,13 @@ impl IOplusTouch for TouchHal {
 fn main() {
     logging::init();
     logging::init_rsbinder_logger();
-    logging::info(concat!("touch-hal build ", env!("CARGO_PKG_VERSION")));
+    logging::info(concat!("touch-hal build ", env!("CARGO_PKG_VERSION"), " (idempotent I2C)"));
     logging::info(&format!("gesture_state at start: [{}]", state()));
     if let Err(e) = ProcessState::init_default() {
         logging::error(&format!("binder init failed: {e:?}"));
         std::process::exit(1);
     }
-    enable_gestures(true);
+    ensure_gestures(true);
     ProcessState::start_thread_pool();
     let binder = BnOplusTouch::new_binder(TouchHal);
     match hub::add_service(SERVICE_NAME, binder.as_binder()) {
