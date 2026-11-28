@@ -1,8 +1,8 @@
-//! Standalone 64-bit Neural-Network AIDL Face HAL (v4 - OpenCV SFace ONNX via tract-onnx).
+//! Standalone 64-bit Dual-Neural AIDL Face HAL (v5 - SFace + MiniFASNetV2 Anti-Spoofing).
 //! - Zero SenseTime blobs, zero `license.lic`, zero APK patches.
-//! - Uses `/vendor/etc/ck8nb_face/sface.onnx` (Apache 2.0) for 128-D deep face embeddings.
+//! - Uses `/vendor/etc/ck8nb_face/sface.onnx` (128-D deep identity) + `liveness.onnx` (anti-photo/screen).
 //! - Multi-face (up to 5 faces), serialized camera handoff + retry, live ColorOS previewSurface,
-//!   blur rejection, and 2-consecutive-frame confirmation.
+//!   blur rejection, and 2-consecutive-frame live confirmation.
 
 #![allow(non_snake_case, dead_code, unused_imports)]
 
@@ -43,7 +43,7 @@ use aidl::android::hardware::keymaster::{
 
 use camera_ndk::CameraSession;
 use face_engine::{
-    analyze_frame, cosine_similarity, init_neural_model, list_enrolled_ids, load_all_faces,
+    analyze_frame, cosine_similarity, init_neural_models, list_enrolled_ids, load_all_faces,
     match_threshold, next_free_face_id, remove_faces, save_face, DetectResult, EMBED_DIM,
     ENROLL_SAMPLES, MAX_FACES_PER_USER,
 };
@@ -171,7 +171,7 @@ impl Interface for FaceSession {}
 
 impl ISession for FaceSession {
     fn generateChallenge(&self) -> BinderResult<()> {
-        let challenge: i64 = 0x434b_386e_4200_0004;
+        let challenge: i64 = 0x434b_386e_4200_0005;
         log_info(&format!("generateChallenge -> {challenge:#x}"));
         let _ = self.cb.onChallengeGenerated(challenge);
         Ok(())
@@ -206,7 +206,7 @@ impl ISession for FaceSession {
         let stop = Arc::new(AtomicBool::new(false));
         *ACTIVE_STOP.lock().unwrap() = Some(stop.clone());
 
-        if !init_neural_model() {
+        if !init_neural_models() {
             log_err("enroll aborted: /vendor/etc/ck8nb_face/sface.onnx not loaded");
             let _ = self.cb.onError(FaceError::HW_UNAVAILABLE, 0);
             return Ok(BnCancellationSignal::new_binder(CancelSignal { stop }));
@@ -243,8 +243,8 @@ impl ISession for FaceSession {
                 if now.duration_since(*ls) < Duration::from_millis(220) {
                     return;
                 }
-                match analyze_frame(frame) {
-                    DetectResult::Good(emb) => {
+                match analyze_frame(frame, true) {
+                    DetectResult::Good(emb, live) => {
                         *ls = now;
                         drop(ls);
                         let mut vec = samples_cb.lock().unwrap();
@@ -257,7 +257,7 @@ impl ISession for FaceSession {
                                 match save_face(user_id, face_id, &vec) {
                                     Ok(()) => {
                                         log_info(&format!(
-                                            "SFace enrollment complete: face_id={face_id} ({count} embeddings) user={user_id}"
+                                            "SFace enrollment complete: face_id={face_id} ({count} embeddings, live={live:.2}) user={user_id}"
                                         ));
                                         done_cb.store(true, Ordering::SeqCst);
                                         stop_cb.store(true, Ordering::SeqCst);
@@ -271,7 +271,9 @@ impl ISession for FaceSession {
                                     }
                                 }
                             } else {
-                                log_info(&format!("SFace enroll face_id={face_id} progress {count}/{ENROLL_SAMPLES}"));
+                                log_info(&format!(
+                                    "SFace enroll face_id={face_id} progress {count}/{ENROLL_SAMPLES} (live={live:.2})"
+                                ));
                                 let _ = cb_frame.onEnrollmentProgress(face_id, remaining);
                             }
                         }
@@ -281,11 +283,15 @@ impl ISession for FaceSession {
                         let mut lh = last_hint_cb.lock().unwrap();
                         if now.duration_since(*lh) >= Duration::from_millis(450) {
                             *lh = now;
+                            if let DetectResult::Spoof(p) = other {
+                                log_info(&format!("enroll rejected spoof frame (live={p:.2})"));
+                            }
                             let info = match other {
                                 DetectResult::TooDark => AcquiredInfo::TOO_DARK,
                                 DetectResult::TooBright => AcquiredInfo::TOO_BRIGHT,
                                 DetectResult::TooBlurry => AcquiredInfo::TOO_MUCH_MOTION,
                                 DetectResult::TooSmall => AcquiredInfo::TOO_FAR,
+                                DetectResult::Spoof(_) => AcquiredInfo::FACE_OBSCURED,
                                 _ => AcquiredInfo::NOT_DETECTED,
                             };
                             let _ = cb_frame.onEnrollmentFrame(&make_enroll_frame(info));
@@ -340,7 +346,7 @@ impl ISession for FaceSession {
         let stop = Arc::new(AtomicBool::new(false));
         *ACTIVE_STOP.lock().unwrap() = Some(stop.clone());
 
-        if !init_neural_model() {
+        if !init_neural_models() {
             let _ = self.cb.onError(FaceError::HW_UNAVAILABLE, 0);
             return Ok(BnCancellationSignal::new_binder(CancelSignal { stop }));
         }
@@ -378,8 +384,8 @@ impl ISession for FaceSession {
                 *lc = now;
                 drop(lc);
 
-                match analyze_frame(frame) {
-                    DetectResult::Good(probe) => {
+                match analyze_frame(frame, true) {
+                    DetectResult::Good(probe, live) => {
                         let mut best_id = 0i32;
                         let mut best_sim = -1.0f32;
                         for (fid, list) in faces_cb.iter() {
@@ -391,7 +397,9 @@ impl ISession for FaceSession {
                                 }
                             }
                         }
-                        log_info(&format!("SFace auth face={best_id} sim={best_sim:.3} (thr={thr:.2})"));
+                        log_info(&format!(
+                            "SFace auth face={best_id} sim={best_sim:.3}({thr:.2}) live={live:.2}"
+                        ));
                         if best_id > 0 && best_sim >= thr {
                             let s = streak_cb.fetch_add(1, Ordering::SeqCst) + 1;
                             if s >= 2 && !matched_cb.swap(true, Ordering::SeqCst) {
@@ -401,6 +409,10 @@ impl ISession for FaceSession {
                         } else {
                             streak_cb.store(0, Ordering::SeqCst);
                         }
+                    }
+                    DetectResult::Spoof(p) => {
+                        log_info(&format!("auth blocked spoof (live={p:.2})"));
+                        streak_cb.store(0, Ordering::SeqCst);
                     }
                     _ => {
                         streak_cb.store(0, Ordering::SeqCst);
@@ -582,10 +594,9 @@ impl IFace for FaceHal {
 }
 
 fn main() {
-    log_info("Ck8nbFaceHal v4 starting (SFace Neural Network ONNX AIDL Face HAL)");
-    // Preload SFace ONNX model in background so service registers immediately at boot.
+    log_info("Ck8nbFaceHal v5 starting (SFace + MiniFASNetV2 Anti-Spoofing AIDL Face HAL)");
     std::thread::spawn(|| {
-        let _ = init_neural_model();
+        let _ = init_neural_models();
     });
     if let Err(e) = ProcessState::init_default() {
         log_err(&format!("binder init failed: {e:?}"));
