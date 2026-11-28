@@ -1,9 +1,5 @@
-//! Pure-HAL Screen-Off / AOD FOD Wake Helper via `/dev/uinput`.
-//! - `inject_f4()` sends Linux KEY_F4 (62 -> Android KEYCODE_F4 via Generic.kl) to trigger
-//!   ColorOS's native ScreenOffGesture / OnScreenFingerprintUiMech black-screen FOD path
-//!   WITHOUT waking the lockscreen.
-//! - `inject_wakeup()` sends Linux KEY_WAKEUP (143) strictly as a safety fallback if the
-//!   panel doesn't exit DOZE via ColorOS's native FOD path.
+//! Pure-HAL Screen-Off / AOD FOD Wake Helper via `/dev/uinput` (`KEY_WAKEUP`).
+//! Pre-creates the uinput device at boot for 0ms first-tap latency.
 
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -15,7 +11,6 @@ use std::time::Duration;
 const EV_SYN: u16 = 0x00;
 const EV_KEY: u16 = 0x01;
 const SYN_REPORT: u16 = 0x00;
-const KEY_F4: u16 = 62;
 const KEY_WAKEUP: u16 = 143;
 
 const UI_SET_EVBIT: libc::c_int = 0x40045564;
@@ -57,7 +52,6 @@ fn ensure_uinput_device(guard: &mut Option<std::fs::File>) -> bool {
     let fd = f.as_raw_fd();
     unsafe {
         libc::ioctl(fd, UI_SET_EVBIT, EV_KEY as libc::c_int);
-        libc::ioctl(fd, UI_SET_KEYBIT, KEY_F4 as libc::c_int);
         libc::ioctl(fd, UI_SET_KEYBIT, KEY_WAKEUP as libc::c_int);
     }
 
@@ -95,7 +89,6 @@ fn ensure_uinput_device(guard: &mut Option<std::fs::File>) -> bool {
     true
 }
 
-/// Pre-initializes the virtual uinput device at HAL boot for 0ms first-tap latency.
 pub fn init() {
     if let Ok(mut guard) = UINPUT_FD.lock() {
         let _ = ensure_uinput_device(&mut guard);
@@ -119,7 +112,7 @@ fn emit_event(f: &mut std::fs::File, ev_type: u16, code: u16, value: i32) {
     let _ = f.write_all(bytes);
 }
 
-fn inject_key(code: u16) -> bool {
+pub fn inject_wakeup() -> bool {
     let mut guard = match UINPUT_FD.lock() {
         Ok(g) => g,
         Err(_) => return false,
@@ -128,20 +121,10 @@ fn inject_key(code: u16) -> bool {
         return false;
     }
     if let Some(ref mut f) = *guard {
-        emit_event(f, EV_KEY, code, 1);
+        emit_event(f, EV_KEY, KEY_WAKEUP, 1);
         emit_event(f, EV_SYN, SYN_REPORT, 0);
-        emit_event(f, EV_KEY, code, 0);
+        emit_event(f, EV_KEY, KEY_WAKEUP, 0);
         emit_event(f, EV_SYN, SYN_REPORT, 0);
     }
     true
-}
-
-/// Injects KEY_F4 (62) DOWN+UP to trigger ColorOS native Screen-Off FOD without waking lockscreen.
-pub fn inject_f4() -> bool {
-    inject_key(KEY_F4)
-}
-
-/// Injects KEY_WAKEUP (143) DOWN+UP as a safety fallback.
-pub fn inject_wakeup() -> bool {
-    inject_key(KEY_WAKEUP)
 }
