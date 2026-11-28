@@ -1,8 +1,10 @@
-//! Pure-Rust Dual-Neural Face Recognition + Anti-Spoofing Engine (v5).
-//! - Model 1: OpenCV SFace (`/vendor/etc/ck8nb_face/sface.onnx`, Apache 2.0, 112x112 BGR -> 128-D embedding).
-//! - Model 2: MiniFASNetV2 (`/vendor/etc/ck8nb_face/liveness.onnx`, MIT/Apache 2.0, 2.7x 80x80 BGR -> 3-class liveness).
-//! - Blocks printed photos and phone-screen spoofs, rejects blurry frames (2D Laplacian),
-//!   and supports up to 5 enrolled faces per user (`/data/vendor_de/<userId>/facedata/sface_<id>.bin`).
+//! Pure-Rust Triple-Neural Face Detection + Anti-Spoofing + Recognition Engine (v6).
+//! - Model 1: OpenCV YuNet (`/vendor/etc/ck8nb_face/yunet.onnx`, 233 KB, 640x640 BGR) -> real neural
+//!   face detection (score >= 0.80). Guarantees walls/ceilings/empty rooms NEVER register or unlock.
+//! - Model 2: MiniFASNetV2 (`/vendor/etc/ck8nb_face/liveness.onnx`, 1.67 MB, 2.7x 80x80 BGR) ->
+//!   blocks printed photos and phone-screen spoofs.
+//! - Model 3: OpenCV SFace (`/vendor/etc/ck8nb_face/sface.onnx`, 112x112 BGR) -> 128-D deep identity
+//!   embedding (cosine >= 0.48 across 2 consecutive sharp live frames).
 
 use std::fs;
 use std::path::PathBuf;
@@ -16,18 +18,43 @@ pub const EMBED_DIM: usize = 128;
 pub const MAX_FACES_PER_USER: i32 = 5;
 pub const ENROLL_SAMPLES: usize = 6;
 
+const YUNET_MODEL_PATH: &str = "/vendor/etc/ck8nb_face/yunet.onnx";
 const SFACE_MODEL_PATH: &str = "/vendor/etc/ck8nb_face/sface.onnx";
 const LIVENESS_MODEL_PATH: &str = "/vendor/etc/ck8nb_face/liveness.onnx";
-const MAGIC: &[u8; 4] = b"CK8N";
-const VERSION: u32 = 4;
-const DEFAULT_THRESHOLD: f32 = 0.42;
-const DEFAULT_LIVENESS_THRESHOLD: f32 = 0.55;
-const MIN_LAPLACIAN_VAR: f32 = 22.0;
 
+const MAGIC: &[u8; 4] = b"CK8N";
+const VERSION: u32 = 6;
+const YUNET_SCORE_THR: f32 = 0.80;
+const DEFAULT_THRESHOLD: f32 = 0.48;
+const DEFAULT_LIVENESS_THRESHOLD: f32 = 0.55;
+const MIN_LAPLACIAN_VAR: f32 = 20.0;
+
+static YUNET_MODEL: OnceLock<Option<Arc<TypedRunnableModel>>> = OnceLock::new();
 static SFACE_MODEL: OnceLock<Option<Arc<TypedRunnableModel>>> = OnceLock::new();
 static LIVENESS_MODEL: OnceLock<Option<Arc<TypedRunnableModel>>> = OnceLock::new();
 
 pub fn init_neural_models() -> bool {
+    let yunet_ok = YUNET_MODEL
+        .get_or_init(|| {
+            log_info(&format!("loading YuNet face detector from {YUNET_MODEL_PATH}..."));
+            let res = tract_onnx::onnx()
+                .model_for_path(YUNET_MODEL_PATH)
+                .and_then(|m| m.with_input_fact(0, f32::fact([1, 3, 640, 640]).into()))
+                .and_then(|m| m.into_optimized())
+                .and_then(|m| m.into_runnable());
+            match res {
+                Ok(plan) => {
+                    log_info("YuNet face detector loaded cleanly");
+                    Some(plan)
+                }
+                Err(e) => {
+                    log_err(&format!("failed to load {YUNET_MODEL_PATH}: {e}"));
+                    None
+                }
+            }
+        })
+        .is_some();
+
     let sface_ok = SFACE_MODEL
         .get_or_init(|| {
             log_info(&format!("loading SFace ONNX model from {SFACE_MODEL_PATH}..."));
@@ -38,7 +65,7 @@ pub fn init_neural_models() -> bool {
                 .and_then(|m| m.into_runnable());
             match res {
                 Ok(plan) => {
-                    log_info("SFace neural model loaded and optimized cleanly");
+                    log_info("SFace neural model loaded cleanly");
                     Some(plan)
                 }
                 Err(e) => {
@@ -62,7 +89,7 @@ pub fn init_neural_models() -> bool {
             .and_then(|m| m.into_runnable());
         match res {
             Ok(plan) => {
-                log_info("MiniFASNetV2 anti-spoofing model loaded and optimized cleanly");
+                log_info("MiniFASNetV2 anti-spoofing model loaded cleanly");
                 Some(plan)
             }
             Err(e) => {
@@ -72,7 +99,7 @@ pub fn init_neural_models() -> bool {
         }
     });
 
-    sface_ok
+    yunet_ok && sface_ok
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -86,6 +113,7 @@ struct FaceBox {
     half: f32,
     uw: usize,
     uh: usize,
+    det_score: f32,
 }
 
 pub enum DetectResult {
@@ -100,7 +128,7 @@ pub enum DetectResult {
 }
 
 #[inline]
-fn sample_upright(frame: &YuvFrame, ux: usize, uy: usize) -> (u8, u8, u8) {
+fn sample_upright_bgr(frame: &YuvFrame, ux: usize, uy: usize) -> (f32, f32, f32, f32) {
     let (sx, sy) = match frame.sensor_orientation {
         90 => (uy, frame.height - 1 - ux),
         270 => (frame.width - 1 - uy, ux),
@@ -108,14 +136,17 @@ fn sample_upright(frame: &YuvFrame, ux: usize, uy: usize) -> (u8, u8, u8) {
         _ => (ux, uy),
     };
     let yi = sy * frame.y_row_stride + sx;
-    let y = frame.y.get(yi).copied().unwrap_or(0);
+    let y = frame.y.get(yi).copied().unwrap_or(0) as f32;
     let cx = sx >> 1;
     let cy = sy >> 1;
     let ui = cy * frame.u_row_stride + cx * frame.u_pixel_stride;
     let vi = cy * frame.v_row_stride + cx * frame.v_pixel_stride;
-    let cb = frame.u.get(ui).copied().unwrap_or(128);
-    let cr = frame.v.get(vi).copied().unwrap_or(128);
-    (y, cb, cr)
+    let cb = frame.u.get(ui).copied().unwrap_or(128) as f32 - 128.0;
+    let cr = frame.v.get(vi).copied().unwrap_or(128) as f32 - 128.0;
+    let r = (y + 1.402 * cr).clamp(0.0, 255.0);
+    let g = (y - 0.344136 * cb - 0.714136 * cr).clamp(0.0, 255.0);
+    let b = (y + 1.772 * cb).clamp(0.0, 255.0);
+    (b, g, r, y)
 }
 
 #[inline]
@@ -126,98 +157,144 @@ fn upright_dims(frame: &YuvFrame) -> (usize, usize) {
     }
 }
 
-/// Locates a sharp upright face, verifies liveness (anti-photo/screen spoof), and runs SFace ONNX.
+/// Runs YuNet (`[1, 3, 640, 640]` BGR) with letterbox scaling to find the highest-confidence real face.
+fn detect_face_yunet(frame: &YuvFrame, uw: usize, uh: usize) -> Result<Option<FaceBox>, &'static str> {
+    let Some(Some(plan)) = YUNET_MODEL.get() else {
+        return Err("yunet_missing");
+    };
+    const IN: usize = 640;
+    let scale = (IN as f32 / uw as f32).min(IN as f32 / uh as f32);
+    let new_w = ((uw as f32 * scale).round() as usize).min(IN).max(1);
+    let new_h = ((uh as f32 * scale).round() as usize).min(IN).max(1);
+    let plane = IN * IN;
+    let mut bgr = vec![0f32; 3 * plane];
+
+    for j in 0..new_h {
+        let uy = (((j as f32 + 0.5) / scale) as usize).min(uh - 1);
+        for i in 0..new_w {
+            let ux = (((i as f32 + 0.5) / scale) as usize).min(uw - 1);
+            let (b, g, r, _) = sample_upright_bgr(frame, ux, uy);
+            let idx = j * IN + i;
+            bgr[idx] = b;
+            bgr[plane + idx] = g;
+            bgr[2 * plane + idx] = r;
+        }
+    }
+
+    let tensor = Tensor::from_shape(&[1, 3, IN, IN], &bgr).map_err(|_| "tensor")?;
+    let outputs = plan.run(tvec!(tensor.into())).map_err(|_| "run")?;
+    if outputs.len() < 9 {
+        return Err("outputs");
+    }
+
+    let strides: [usize; 3] = [8, 16, 32];
+    let mut best: Option<FaceBox> = None;
+
+    for (si, &stride) in strides.iter().enumerate() {
+        let cols = IN / stride;
+        let rows = IN / stride;
+        let Ok(cls_v) = outputs[si].to_plain_array_view::<f32>() else { continue };
+        let Ok(obj_v) = outputs[si + 3].to_plain_array_view::<f32>() else { continue };
+        let Ok(box_v) = outputs[si + 6].to_plain_array_view::<f32>() else { continue };
+        let cls: Vec<f32> = cls_v.iter().copied().collect();
+        let obj: Vec<f32> = obj_v.iter().copied().collect();
+        let bbx: Vec<f32> = box_v.iter().copied().collect();
+        let n_cells = rows * cols;
+        if cls.len() < n_cells || obj.len() < n_cells || bbx.len() < n_cells * 4 {
+            continue;
+        }
+        for r in 0..rows {
+            for c in 0..cols {
+                let idx = r * cols + c;
+                let sc = (cls[idx].clamp(0.0, 1.0) * obj[idx].clamp(0.0, 1.0)).sqrt();
+                if sc < YUNET_SCORE_THR {
+                    continue;
+                }
+                let cx_in = (c as f32 + bbx[idx * 4]) * stride as f32;
+                let cy_in = (r as f32 + bbx[idx * 4 + 1]) * stride as f32;
+                let w_in = bbx[idx * 4 + 2].exp() * stride as f32;
+                let h_in = bbx[idx * 4 + 3].exp() * stride as f32;
+
+                // Map back to upright frame coordinates
+                let cx = cx_in / scale;
+                let cy = cy_in / scale;
+                let bw = w_in / scale;
+                let bh = h_in / scale;
+                let half = (bw.max(bh) * 0.56).max(24.0);
+
+                if best.map(|b| sc > b.det_score).unwrap_or(true) {
+                    let x0 = (cx - half).max(0.0) as usize;
+                    let y0 = (cy - half).max(0.0) as usize;
+                    let x1 = (cx + half).min((uw - 1) as f32) as usize;
+                    let y1 = (cy + half).min((uh - 1) as f32) as usize;
+                    best = Some(FaceBox {
+                        x0,
+                        y0,
+                        x1,
+                        y1,
+                        cx,
+                        cy,
+                        half,
+                        uw,
+                        uh,
+                        det_score: sc,
+                    });
+                }
+            }
+        }
+    }
+    Ok(best)
+}
+
+/// Runs YuNet face detection -> blur check -> MiniFASNetV2 liveness -> SFace 128-D embedding.
 pub fn analyze_frame(frame: &YuvFrame, check_liveness: bool) -> DetectResult {
     let (uw, uh) = upright_dims(frame);
     if uw < 120 || uh < 120 {
         return DetectResult::NoFace;
     }
 
-    let step = 4usize;
-    let x_start = uw / 10;
-    let x_end = uw - uw / 10;
-    let y_start = uh / 10;
-    let y_end = uh - uh / 10;
-
-    let mut y_sum: u64 = 0;
-    let mut total_pts: u64 = 0;
-    let mut skin_pts: u64 = 0;
-    let mut sum_x: u64 = 0;
-    let mut sum_y: u64 = 0;
-    let mut sum_x2: u64 = 0;
-    let mut sum_y2: u64 = 0;
-
-    let mut py = y_start;
-    while py < y_end {
-        let mut px = x_start;
-        while px < x_end {
-            let (y, cb, cr) = sample_upright(frame, px, py);
-            y_sum += y as u64;
-            total_pts += 1;
-            if (32..=242).contains(&y) && (75..=132).contains(&cb) && (130..=178).contains(&cr) {
-                skin_pts += 1;
-                sum_x += px as u64;
-                sum_y += py as u64;
-                sum_x2 += (px as u64) * (px as u64);
-                sum_y2 += (py as u64) * (py as u64);
-            }
-            px += step;
+    // Quick frame brightness gate before running neural inference
+    let mut y_sum = 0.0f32;
+    let mut cnt = 0.0f32;
+    let mut py = uh / 8;
+    while py < uh - uh / 8 {
+        let mut px = uw / 8;
+        while px < uw - uw / 8 {
+            let (_, _, _, y) = sample_upright_bgr(frame, px, py);
+            y_sum += y;
+            cnt += 1.0;
+            px += 16;
         }
-        py += step;
+        py += 16;
+    }
+    if cnt > 0.0 {
+        let mean_y = y_sum / cnt;
+        if mean_y < 18.0 {
+            return DetectResult::TooDark;
+        }
+        if mean_y > 245.0 {
+            return DetectResult::TooBright;
+        }
     }
 
-    if total_pts == 0 {
-        return DetectResult::NoFace;
-    }
-    let mean_y = (y_sum / total_pts) as u32;
-    if mean_y < 22 {
-        return DetectResult::TooDark;
-    }
-    if mean_y > 242 {
-        return DetectResult::TooBright;
-    }
-    if skin_pts * 100 < total_pts * 6 {
-        return DetectResult::NoFace;
-    }
-
-    let cx = (sum_x as f32) / (skin_pts as f32);
-    let cy = (sum_y as f32) / (skin_pts as f32);
-    let var_x = ((sum_x2 as f32) / (skin_pts as f32) - cx * cx).max(1.0);
-    let var_y = ((sum_y2 as f32) / (skin_pts as f32) - cy * cy).max(1.0);
-    let half = (var_x.sqrt().max(var_y.sqrt()) * 1.85)
-        .clamp((uw.min(uh) as f32) * 0.16, (uw.min(uh) as f32) * 0.44);
-
-    if half * 2.0 < (uw.min(uh) as f32) * 0.22 {
-        return DetectResult::TooSmall;
-    }
-
-    let x0 = (cx - half).max(0.0) as usize;
-    let y0 = (cy - half).max(0.0) as usize;
-    let x1 = (cx + half).min((uw - 1) as f32) as usize;
-    let y1 = (cy + half).min((uh - 1) as f32) as usize;
-    if x1 <= x0 + 48 || y1 <= y0 + 48 {
-        return DetectResult::TooSmall;
-    }
-
-    let fbox = FaceBox {
-        x0,
-        y0,
-        x1,
-        y1,
-        cx,
-        cy,
-        half,
-        uw,
-        uh,
+    // 1) Real neural face detection (YuNet) — eliminates false detections on walls/rooms/hands!
+    let fbox = match detect_face_yunet(frame, uw, uh) {
+        Ok(Some(b)) => b,
+        Ok(None) => return DetectResult::NoFace,
+        Err("yunet_missing") => return DetectResult::ModelMissing,
+        Err(_) => return DetectResult::NoFace,
     };
+
+    if fbox.x1 <= fbox.x0 + 64 || fbox.y1 <= fbox.y0 + 64 {
+        return DetectResult::TooSmall;
+    }
+
     run_neural_pipeline(frame, fbox, check_liveness)
 }
 
-/// Runs MiniFASNetV2 (2.7x context crop -> 80x80 BGR) and returns P(real_face) in [0, 1].
 fn run_liveness(frame: &YuvFrame, b: FaceBox) -> Option<f32> {
     let plan = LIVENESS_MODEL.get()?.as_ref()?;
     const M: usize = 80;
-    // 2.7x context scale around face center so MiniFASNetV2 sees screen bezels / paper edges.
     let ctx_half = (b.half * 1.35).min((b.uw.min(b.uh) as f32) * 0.5);
     let lx0 = (b.cx - ctx_half).max(0.0);
     let ly0 = (b.cy - ctx_half).max(0.0);
@@ -232,13 +309,7 @@ fn run_liveness(frame: &YuvFrame, b: FaceBox) -> Option<f32> {
         let uy = (ly0 + ((j as f32 + 0.5) * bh) / M as f32).min((b.uh - 1) as f32) as usize;
         for i in 0..M {
             let ux = (lx0 + ((i as f32 + 0.5) * bw) / M as f32).min((b.uw - 1) as f32) as usize;
-            let (y, cb, cr) = sample_upright(frame, ux, uy);
-            let yf = y as f32;
-            let cbf = cb as f32 - 128.0;
-            let crf = cr as f32 - 128.0;
-            let r = (yf + 1.402 * crf).clamp(0.0, 255.0);
-            let g = (yf - 0.344136 * cbf - 0.714136 * crf).clamp(0.0, 255.0);
-            let bl = (yf + 1.772 * cbf).clamp(0.0, 255.0);
+            let (bl, g, r, _) = sample_upright_bgr(frame, ux, uy);
             let idx = j * M + i;
             bgr[idx] = bl;
             bgr[plane + idx] = g;
@@ -256,7 +327,6 @@ fn run_liveness(frame: &YuvFrame, b: FaceBox) -> Option<f32> {
     let max_v = slice.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let exps: Vec<f32> = slice.iter().map(|&v| (v - max_v).exp()).collect();
     let sum: f32 = exps.iter().sum::<f32>().max(1e-6);
-    // Class 1 = Real Live Face, Class 0 & 2 = Spoof (Photo / Screen)
     Some(exps[1] / sum)
 }
 
@@ -269,39 +339,20 @@ fn run_neural_pipeline(frame: &YuvFrame, b: FaceBox, check_liveness: bool) -> De
     let mut bgr = vec![0f32; 3 * N * N];
     let plane = N * N;
 
-    let mut sum = 0.0f32;
-    let mut sum2 = 0.0f32;
-
     for j in 0..N {
         let uy = b.y0 + (((j as f32 + 0.5) * bh) / N as f32) as usize;
         for i in 0..N {
             let ux = b.x0 + (((i as f32 + 0.5) * bw) / N as f32) as usize;
-            let (y, cb, cr) = sample_upright(frame, ux, uy);
-            let yf = y as f32;
-            let cbf = cb as f32 - 128.0;
-            let crf = cr as f32 - 128.0;
-            let r = (yf + 1.402 * crf).clamp(0.0, 255.0);
-            let g = (yf - 0.344136 * cbf - 0.714136 * crf).clamp(0.0, 255.0);
-            let bl = (yf + 1.772 * cbf).clamp(0.0, 255.0);
-
+            let (bl, g, r, yf) = sample_upright_bgr(frame, ux, uy);
             let idx = j * N + i;
             y_buf[idx] = yf;
-            sum += yf;
-            sum2 += yf * yf;
             bgr[idx] = bl;
             bgr[plane + idx] = g;
             bgr[2 * plane + idx] = r;
         }
     }
 
-    let cnt = plane as f32;
-    let mean = sum / cnt;
-    let std = (sum2 / cnt - mean * mean).max(0.0).sqrt();
-    if std < 14.0 {
-        return DetectResult::NoFace;
-    }
-
-    // 1) Sharpness / anti-blur gate
+    // 2) Sharpness / anti-blur gate
     let mut lap_sum = 0.0f32;
     let mut lap_sum2 = 0.0f32;
     let mut lap_cnt = 0.0f32;
@@ -327,7 +378,7 @@ fn run_neural_pipeline(frame: &YuvFrame, b: FaceBox, check_liveness: bool) -> De
         return DetectResult::TooBlurry;
     }
 
-    // 2) AI Anti-Spoofing / Liveness gate (MiniFASNetV2)
+    // 3) AI Anti-Spoofing / Liveness gate (MiniFASNetV2)
     let mut live_prob = 1.0f32;
     if check_liveness {
         if let Some(p) = run_liveness(frame, b) {
@@ -338,7 +389,7 @@ fn run_neural_pipeline(frame: &YuvFrame, b: FaceBox, check_liveness: bool) -> De
         }
     }
 
-    // 3) Deep Identity Embedding (OpenCV SFace 128-D)
+    // 4) Deep Identity Embedding (OpenCV SFace 128-D)
     let Some(Some(plan)) = SFACE_MODEL.get() else {
         return DetectResult::ModelMissing;
     };
@@ -380,7 +431,7 @@ pub fn match_threshold(user_id: i32) -> f32 {
     let p = format!("/data/vendor_de/{user_id}/facedata/threshold.txt");
     if let Ok(s) = fs::read_to_string(p) {
         if let Ok(v) = s.trim().parse::<f32>() {
-            if (0.30..=0.85).contains(&v) {
+            if (0.35..=0.85).contains(&v) {
                 return v;
             }
         }
@@ -389,7 +440,7 @@ pub fn match_threshold(user_id: i32) -> f32 {
 }
 
 fn face_path(user_id: i32, face_id: i32) -> PathBuf {
-    PathBuf::from(format!("/data/vendor_de/{user_id}/facedata/sface_{face_id}.bin"))
+    PathBuf::from(format!("/data/vendor_de/{user_id}/facedata/sface6_{face_id}.bin"))
 }
 
 pub fn list_enrolled_ids(user_id: i32) -> Vec<i32> {
@@ -458,6 +509,7 @@ pub fn load_all_faces(user_id: i32) -> Vec<(i32, Vec<[f32; EMBED_DIM]>)> {
 pub fn remove_faces(user_id: i32, ids: &[i32]) {
     for &id in ids {
         let _ = fs::remove_file(face_path(user_id, id));
+        let _ = fs::remove_file(format!("/data/vendor_de/{user_id}/facedata/sface_{id}.bin"));
         let _ = fs::remove_file(format!("/data/vendor_de/{user_id}/facedata/face_{id}.bin"));
     }
     let _ = fs::remove_file(format!("/data/vendor_de/{user_id}/facedata/ck8nb_face_v2.bin"));

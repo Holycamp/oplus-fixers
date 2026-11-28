@@ -31,11 +31,18 @@ jobs:
         run: |
           cargo build --release --manifest-path ck8nb-vendor-services/face-hal/Cargo.toml --target aarch64-linux-android
 
-      - name: Stage /vendor/ package
+      - name: Stage /vendor/ package + YuNet, SFace & MiniFASNetV2 ONNX models
         run: |
           mkdir -p dist/vendor/bin/hw dist/vendor/etc/init dist/vendor/etc/vintf/manifest dist/vendor/etc/ck8nb_face
           cp ck8nb-vendor-services/face-hal/target/aarch64-linux-android/release/ck8nb-face-hal dist/vendor/bin/hw/android.hardware.biometrics.face-service.ck8nb
-          curl -fL "https://huggingface.co/opencv/face_recognition_sface/resolve/main/face_recognition_sface_2021dec.onnx" -o dist/vendor/etc/ck8nb_face/sface.onnx
+          curl -fL "https://huggingface.co/opencv/face_detection_yunet/resolve/main/face_detection_yunet_2023mar.onnx" \
+            -o dist/vendor/etc/ck8nb_face/yunet.onnx
+          curl -fL "https://huggingface.co/opencv/face_recognition_sface/resolve/main/face_recognition_sface_2021dec.onnx" \
+            -o dist/vendor/etc/ck8nb_face/sface.onnx
+          (curl -fL "https://github.com/serengil/deepface_models/releases/download/v1.0/2.7_80x80_MiniFASNetV2.onnx" \
+            -o dist/vendor/etc/ck8nb_face/liveness.onnx || \
+           curl -fL "https://github.com/QingHeYang/Silent-Face-Anti-Spoofing-onnx/raw/main/onnx/2.7_80x80_MiniFASNetV2.onnx" \
+            -o dist/vendor/etc/ck8nb_face/liveness.onnx)
           ls -lh dist/vendor/bin/hw/ dist/vendor/etc/ck8nb_face/
 
       - name: Upload Face HAL Artifact

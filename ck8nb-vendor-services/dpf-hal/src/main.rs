@@ -1,14 +1,9 @@
-// IDisplayPanelFeature V1 HAL for Tecno CK8nB (Transsion NT37703 DSI video-mode panel, MTK).
-// Direct Evdev Zero-Latency FOD + Xia SurfaceFlinger Delegation + Panoramic All-Day AOD:
-//   1. Direct `/dev/input/eventN` (`mtk-tpd`) watcher for `EV_KEY 0x00c3 (195) DOWN/UP`:
-//      fires HBM (screen-on) or KEY_WAKEUP (screen-off) ~15-20ms BEFORE `/dev/kmsg` flushes.
-//   2. Xia v7@1.2 Fingerprint Delegation: returns `StatusCode::UnknownTransaction` for FOD
-//      feature IDs (22, 23, 28, 179, 211) so ColorOS uses MediaTek SurfaceFlinger's native
-//      `NOTIFY_DISP_FINGER_LAYER` (transact 20004).
-//   3. Pre-opened Netlink uevent socket + calibrated 12ms `FULL_HBM_SET` pulse (1.5 frames at
-//      120Hz so Goodix succeeds on its very first optical capture instead of retrying a dim frame),
-//      plus a 28ms backup pulse.
-//   4. Inline HBM on `panel_doze_disable end` / `lcm_setbacklight_cmdq level =` (0ms extra sleep).
+// CK8nB Goodix FOD + DisplayPanelFeature Coexistence Daemon (for Stock hwcomposer + Xia obright v7@1.2).
+// - Waits 2.5s at boot and checks if Xia `obright` already registered `IDisplayPanelFeature/default`.
+//   If `obright` is present, lets `obright` own `IDisplayPanelFeature/default` cleanly (no fight over
+//   AOD feature ID 217 or brightness) while this daemon runs `gfpatch` + `evdev_fod_watch` + `fod_watch`!
+//   If `obright` is absent, registers `IDisplayPanelFeature/default` itself as fallback.
+// - Direct `/dev/input/eventN` (`mtk-tpd`, nice -10) listener for `EV_KEY 195` + `/dev/kmsg` panel watcher.
 mod bindings;
 mod fod_wake;
 mod gfpatch;
@@ -20,7 +15,7 @@ use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 
 const HBM_NODE: &str = "/sys/kernel/tran_display/lcm_hbm_state";
-const KEY_FOD_TRAN: u16 = 195; // 0x00c3 emitted by FocalTech mtk-tpd on FOD down/up
+const KEY_FOD_TRAN: u16 = 195;
 const EV_KEY: u16 = 0x01;
 
 #[repr(C)]
@@ -85,8 +80,8 @@ impl IDisplayPanelFeature for Dpf {
             return Err(StatusCode::UnknownTransaction.into());
         }
         let reply = match id {
-            217 => 15, // GetDisplayLongruiAOD: Panoramic/Full-Screen + All-Day + Scheduled + smooth
-            193 => 1,  // GetDisplayPanelVideo: DSI video-mode panel
+            217 => 15,
+            193 => 1,
             _ => 0,
         };
         if values.is_empty() {
@@ -169,13 +164,10 @@ fn send_full_hbm_uevent() {
 
 fn announce_hbm() {
     std::thread::spawn(|| {
-        // 12ms (~1.5 frames at 120Hz) ensures full OLED HBM peak brightness so Goodix's very first
-        // capture succeeds instead of failing on a dim frame and retrying (+150ms penalty).
         std::thread::sleep(std::time::Duration::from_millis(12));
         if DOWN.load(Ordering::SeqCst) {
             send_full_hbm_uevent();
         }
-        // Fast backup pulse if Goodix wasn't ready yet
         std::thread::sleep(std::time::Duration::from_millis(28));
         if DOWN.load(Ordering::SeqCst) {
             send_full_hbm_uevent();
@@ -246,8 +238,6 @@ fn find_touch_evdev() -> String {
     "/dev/input/event3".to_string()
 }
 
-/// Direct touch evdev listener: catches FocalTech `EV_KEY 0x00c3 (195)` DOWN/UP directly from
-/// `/dev/input/eventN` (~15-20ms earlier than `/dev/kmsg` `fod finger down`).
 fn evdev_fod_watch() {
     unsafe {
         libc::setpriority(libc::PRIO_PROCESS, 0, -10);
@@ -303,7 +293,7 @@ fn fod_watch() {
             }
         };
         unsafe { lseek_end(&f) };
-        logging::info("fod watch running (kmsg + evdev)");
+        logging::info("fod watch running (kmsg + evdev, stock-hwc/obright coexistence)");
         let mut buf = vec![0u8; 8192];
         loop {
             match f.read(&mut buf) {
@@ -410,12 +400,29 @@ fn main() {
     std::thread::spawn(gfpatch::run);
     std::thread::spawn(evdev_fod_watch);
     std::thread::spawn(fod_watch);
+
+    // Yield IDisplayPanelFeature/default to Xia obright if installed in /vendor/bin/hw/.
+    let has_obright = std::fs::read_dir("/vendor/bin/hw")
+        .ok()
+        .map(|rd| {
+            rd.filter_map(|e| e.ok()).any(|e| {
+                e.file_name().to_string_lossy().contains("xia.display.adaptor")
+            })
+        })
+        .unwrap_or(false);
+    if has_obright {
+        logging::info("Xia obright detected -> yielding IDisplayPanelFeature/default, running pure FOD daemon");
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(3600));
+        }
+    }
+
     ProcessState::start_thread_pool();
     let binder = BnDisplayPanelFeature::new_binder(Dpf);
     match hub::add_service(SERVICE_NAME, binder.as_binder()) {
         Ok(()) => logging::info(&format!("registered {SERVICE_NAME}")),
         Err(e) => {
-            logging::error(&format!("register failed: {e:?}; continuing without the binder service"));
+            logging::error(&format!("register failed: {e:?}; running pure FOD daemon"));
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(3600));
             }
