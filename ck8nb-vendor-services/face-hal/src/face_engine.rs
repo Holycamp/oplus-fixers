@@ -7,7 +7,7 @@
 
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use tract_onnx::prelude::*;
 
 use crate::camera_ndk::YuvFrame;
@@ -23,8 +23,7 @@ const VERSION: u32 = 4;
 const DEFAULT_THRESHOLD: f32 = 0.42;
 const MIN_LAPLACIAN_VAR: f32 = 22.0;
 
-type SfacePlan = TypedRunnableModel;
-static SFACE_MODEL: OnceLock<Option<Mutex<SfacePlan>>> = OnceLock::new();
+static SFACE_MODEL: OnceLock<Option<Arc<TypedRunnableModel>>> = OnceLock::new();
 
 pub fn init_neural_model() -> bool {
     let slot = SFACE_MODEL.get_or_init(|| {
@@ -37,7 +36,7 @@ pub fn init_neural_model() -> bool {
         match res {
             Ok(plan) => {
                 log_info("SFace neural model loaded and optimized cleanly");
-                Some(Mutex::new(plan))
+                Some(plan)
             }
             Err(e) => {
                 log_err(&format!("failed to load {SFACE_MODEL_PATH}: {e}"));
@@ -238,13 +237,10 @@ fn run_sface(frame: &YuvFrame, b: FaceBox) -> DetectResult {
         return DetectResult::TooBlurry;
     }
 
-    let Some(Some(model_mtx)) = SFACE_MODEL.get() else {
+    let Some(Some(plan)) = SFACE_MODEL.get() else {
         return DetectResult::ModelMissing;
     };
     let Ok(tensor) = Tensor::from_shape(&[1, 3, N, N], &bgr) else {
-        return DetectResult::NoFace;
-    };
-    let Ok(plan) = model_mtx.lock() else {
         return DetectResult::NoFace;
     };
     let Ok(outputs) = plan.run(tvec!(tensor.into())) else {
