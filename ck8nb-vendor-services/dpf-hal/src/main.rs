@@ -18,12 +18,14 @@ mod logging;
 use bindings::{BnDisplayPanelFeature, IDisplayPanelFeature};
 use rsbinder::{hub, BinderResult, Interface, ProcessState, StatusCode};
 use std::ffi::CString;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const HBM_NODE: &str = "/sys/kernel/tran_display/lcm_hbm_state";
 const AOD_GESTURE_PATH: &str = "/dev/ck8nb_aod_gesture";
+const FOD_WAKE_TS_PATH: &str = "/dev/ck8nb_fod_wake_ts";
 const EV_KEY: u16 = 0x01;
 const EV_ABS: u16 = 0x03;
 const KEY_FOD_TRAN: u16 = 195;   // 0x00c3 FocalTech FOD down/up
@@ -152,6 +154,8 @@ static LIT: AtomicBool = AtomicBool::new(false);
 static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
 static RETRY_PENDING: AtomicBool = AtomicBool::new(false);
 static LAST_WAKE_MS: AtomicU64 = AtomicU64::new(0);
+static FOD_ARMED: AtomicBool = AtomicBool::new(true);
+static LOGCAT_MONITOR_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 fn now_ms() -> u64 {
     static BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -195,6 +199,7 @@ impl IDisplayPanelFeature for Dpf {
         match id {
             22 | 23 => {
                 if v0 != 0 {
+                    FOD_ARMED.store(true, Ordering::SeqCst);
                     if DOWN.load(Ordering::SeqCst)
                         && !SCREEN_OFF.load(Ordering::SeqCst)
                         && !IN_DOZE.load(Ordering::SeqCst)
@@ -203,19 +208,21 @@ impl IDisplayPanelFeature for Dpf {
                         trigger_hbm_now();
                     }
                 } else {
-                    stop_cpu_boost();
+                    disarm_fod();
                 }
                 return Err(StatusCode::UnknownTransaction.into());
             }
             28 => {
-                if v0 != 0
-                    && !SCREEN_OFF.load(Ordering::SeqCst)
-                    && !IN_DOZE.load(Ordering::SeqCst)
-                    && !DOZE_DISABLING.load(Ordering::SeqCst)
-                {
-                    DOWN.store(true, Ordering::SeqCst);
-                    boost_cpu_for_fod();
-                    trigger_hbm_now();
+                if v0 != 0 {
+                    FOD_ARMED.store(true, Ordering::SeqCst);
+                    if !SCREEN_OFF.load(Ordering::SeqCst)
+                        && !IN_DOZE.load(Ordering::SeqCst)
+                        && !DOZE_DISABLING.load(Ordering::SeqCst)
+                    {
+                        DOWN.store(true, Ordering::SeqCst);
+                        boost_cpu_for_fod();
+                        trigger_hbm_now();
+                    }
                 }
                 return Err(StatusCode::UnknownTransaction.into());
             }
@@ -312,9 +319,30 @@ fn force_hbm_after_wake() {
 /// Wakes panel from DOZE/sleep cleanly without spamming `lcm_hbm_state` while the DRM driver is waking.
 /// `panel_doze_disable end` / `lcm_prepare end` in `fod_watch()` triggers HBM the instant wake completes;
 /// the 160ms fallback only fires if a kernel event was missed.
+fn mark_fod_wake_ts() {
+    let ts = unix_ms().to_string();
+    if std::fs::write(FOD_WAKE_TS_PATH, ts.as_bytes()).is_ok() {
+        unsafe {
+            let _ = libc::chmod(
+                b"/dev/ck8nb_fod_wake_ts ".as_ptr() as *const libc::c_char,
+                0o666,
+            );
+        }
+    }
+}
+
+fn disarm_fod() {
+    FOD_ARMED.store(false, Ordering::SeqCst);
+    stop_cpu_boost();
+    if LIT.swap(false, Ordering::SeqCst) {
+        let _ = hbm(false);
+    }
+}
+
 fn start_panel_wake() {
     if !WAKE_PENDING.swap(true, Ordering::SeqCst) {
         LAST_WAKE_MS.store(now_ms(), Ordering::SeqCst);
+        mark_fod_wake_ts();
         std::thread::spawn(|| {
             fod_wake::inject_wakeup();
             std::thread::sleep(std::time::Duration::from_millis(160));
@@ -329,14 +357,21 @@ fn start_panel_wake() {
 }
 
 fn handle_fod_down() {
-    boost_cpu_for_fod();
     if SCREEN_OFF.load(Ordering::SeqCst) || IN_DOZE.load(Ordering::SeqCst) {
+        FOD_ARMED.store(true, Ordering::SeqCst);
+        boost_cpu_for_fod();
         DOWN.store(true, Ordering::SeqCst);
         start_panel_wake();
     } else if WAKE_PENDING.load(Ordering::SeqCst) || DOZE_DISABLING.load(Ordering::SeqCst) {
+        boost_cpu_for_fod();
         DOWN.store(true, Ordering::SeqCst);
     } else {
-        // Screen is awake: fire HBM immediately (no IDisplayPanelFeature arm gate needed)
+        // Screen is awake: ONLY boost CPU + fire HBM when FOD is actually armed
+        // (Lockscreen / BiometricPrompt / Enrollment). Completely ignore unlocked Home Screen taps!
+        if LOGCAT_MONITOR_ACTIVE.load(Ordering::Relaxed) && !FOD_ARMED.load(Ordering::SeqCst) {
+            return;
+        }
+        boost_cpu_for_fod();
         DOWN.store(true, Ordering::SeqCst);
         trigger_hbm_now();
     }
@@ -657,6 +692,7 @@ fn fod_watch() {
                         IN_DOZE.store(true, Ordering::SeqCst);
                         SCREEN_OFF.store(true, Ordering::SeqCst);
                         DOZE_DISABLING.store(false, Ordering::SeqCst);
+                        FOD_ARMED.store(true, Ordering::SeqCst);
                     }
 
                     if is_doze_dis_begin {
@@ -683,15 +719,20 @@ fn fod_watch() {
                         if DOWN.load(Ordering::SeqCst) && !DOZE_DISABLING.load(Ordering::SeqCst) {
                             let since_wake =
                                 now_ms().saturating_sub(LAST_WAKE_MS.load(Ordering::SeqCst));
-                            if since_wake > 220 && !WAKE_PENDING.load(Ordering::SeqCst) {
-                                start_panel_wake();
+                            if SCREEN_OFF.load(Ordering::SeqCst) || IN_DOZE.load(Ordering::SeqCst) {
+                                // Panel is still asleep; let lcm_prepare end / panel_doze_disable end fire HBM once.
+                                if since_wake > 220 && !WAKE_PENDING.load(Ordering::SeqCst) {
+                                    start_panel_wake();
+                                }
                             } else if !WAKE_PENDING.load(Ordering::SeqCst)
                                 && !RETRY_PENDING.swap(true, Ordering::SeqCst)
                             {
                                 std::thread::spawn(|| {
-                                    std::thread::sleep(std::time::Duration::from_millis(8));
+                                    std::thread::sleep(std::time::Duration::from_millis(20));
                                     RETRY_PENDING.store(false, Ordering::SeqCst);
-                                    trigger_hbm_now();
+                                    if !SCREEN_OFF.load(Ordering::SeqCst) {
+                                        trigger_hbm_now();
+                                    }
                                 });
                             }
                         }
@@ -717,13 +758,13 @@ fn fod_watch() {
                             let off = !new_mode.contains("TRAN_ACTIVE_MODE");
                             if off {
                                 SCREEN_OFF.store(true, Ordering::SeqCst);
+                                FOD_ARMED.store(true, Ordering::SeqCst);
                             } else if !IN_DOZE.load(Ordering::SeqCst)
                                 && !DOZE_DISABLING.load(Ordering::SeqCst)
                             {
+                                // Only clear SCREEN_OFF here; let lcm_prepare end / panel_doze_disable end
+                                // trigger force_hbm_after_wake() so HBM doesn't flap 1->0->1 before LCM is ready.
                                 SCREEN_OFF.store(false, Ordering::SeqCst);
-                                if WAKE_PENDING.swap(false, Ordering::SeqCst) {
-                                    force_hbm_after_wake();
-                                }
                             }
                         }
                     }
@@ -753,6 +794,69 @@ unsafe fn lseek_end(f: &std::fs::File) {
     lseek(f.as_raw_fd(), 0, 2);
 }
 
+/// Event-driven, 0% idle CPU watcher for FOD armed/disarmed state via filtered logcat.
+/// Works seamlessly even when Xia `OPlus-Brightness-Adaptor` owns `IDisplayPanelFeature/default`.
+fn fod_state_watch() {
+    loop {
+        let child = Command::new("/system/bin/logcat")
+            .args([
+                "-b",
+                "main",
+                "-T",
+                "1",
+                "-s",
+                "SystemUi--Keyguard:I",
+                "BiometricScheduler:D",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+
+        let mut child = match child {
+            Ok(c) => c,
+            Err(e) => {
+                LOGCAT_MONITOR_ACTIVE.store(false, Ordering::SeqCst);
+                logging::error(&format!("fod_state_watch: spawn logcat failed: {e}"));
+                std::thread::sleep(std::time::Duration::from_secs(10));
+                continue;
+            }
+        };
+
+        if let Some(stdout) = child.stdout.take() {
+            LOGCAT_MONITOR_ACTIVE.store(true, Ordering::SeqCst);
+            logging::info("fod_state_watch active (Home Screen FOD/CPU-boost gating enabled)");
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                if line.contains("OnScreenFingerprintIcon-->setVisibility VISIBLE") {
+                    FOD_ARMED.store(true, Ordering::SeqCst);
+                } else if line.contains("OnScreenFingerprintIcon-->setVisibility INVISIBLE")
+                    || line.contains("OnScreenFingerprintIcon-->setVisibility GONE")
+                {
+                    disarm_fod();
+                } else if line.contains("onKeyguardShowingChanged") {
+                    if line.contains("keyguard show:false") {
+                        disarm_fod();
+                    } else if line.contains("keyguard show:true") {
+                        FOD_ARMED.store(true, Ordering::SeqCst);
+                    }
+                } else if line.contains("BiometricScheduler")
+                    && (line.contains("FingerprintAuthenticationClient")
+                        || line.contains("FingerprintEnrollClient"))
+                {
+                    if line.contains("[Starting") {
+                        FOD_ARMED.store(true, Ordering::SeqCst);
+                    } else if line.contains("[Finishing]") {
+                        disarm_fod();
+                    }
+                }
+            }
+        }
+        let _ = child.wait();
+        LOGCAT_MONITOR_ACTIVE.store(false, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    }
+}
+
 fn main() {
     logging::init();
     logging::init_rsbinder_logger();
@@ -766,6 +870,7 @@ fn main() {
     std::thread::spawn(gfpatch::run);
     std::thread::spawn(evdev_fod_watch);
     std::thread::spawn(fod_watch);
+    std::thread::spawn(fod_state_watch);
     ProcessState::start_thread_pool();
     let binder = BnDisplayPanelFeature::new_binder(Dpf);
     match hub::add_service(SERVICE_NAME, binder.as_binder()) {

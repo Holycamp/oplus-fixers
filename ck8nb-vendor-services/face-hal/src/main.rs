@@ -51,7 +51,23 @@ use rsbinder::{hub, BinderResult, Interface, ProcessState, Strong};
 use std::ffi::CString;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const FOD_WAKE_TS_PATH: &str = "/dev/ck8nb_fod_wake_ts";
+const FOD_WAKE_WINDOW_MS: u64 = 1500;
+const FOD_DEFER_MS: u64 = 850;
+
+fn recent_fod_wake_ms() -> Option<u64> {
+    let raw = std::fs::read_to_string(FOD_WAKE_TS_PATH).ok()?;
+    let ts: u64 = raw.trim().parse().ok()?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_millis() as u64;
+    let age = now.saturating_sub(ts);
+    if age <= FOD_WAKE_WINDOW_MS {
+        Some(age)
+    } else {
+        None
+    }
+}
 
 const SERVICE_NAME: &str = "android.hardware.biometrics.face.IFace/default";
 const ANDROID_LOG_INFO: libc::c_int = 4;
@@ -365,66 +381,91 @@ impl ISession for FaceSession {
         let last_check = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
         let faces_arc = Arc::new(faces);
 
-        let cam_res = open_camera_with_retry(None, stop.clone(), || {
-            let matched_cb = matched.clone();
-            let streak_cb = streak.clone();
-            let stop_cb = stop.clone();
-            let cb_frame = cb.clone();
-            let faces_cb = faces_arc.clone();
-            let last_check_cb = last_check.clone();
-            Box::new(move |frame| {
-                if matched_cb.load(Ordering::Relaxed) || stop_cb.load(Ordering::Relaxed) {
-                    return;
-                }
-                let now = Instant::now();
-                let mut lc = last_check_cb.lock().unwrap_or_else(|e| e.into_inner());
-                if now.duration_since(*lc) < Duration::from_millis(140) {
-                    return;
-                }
-                *lc = now;
-                drop(lc);
+        let fod_wake_age = recent_fod_wake_ms();
+        let stop_for_thread = stop.clone();
 
-                match analyze_frame(frame, true) {
-                    DetectResult::Good(probe, live) => {
-                        let mut best_id = 0i32;
-                        let mut best_sim = -1.0f32;
-                        for (fid, list) in faces_cb.iter() {
-                            for t in list {
-                                let s = cosine_similarity(&probe, t);
-                                if s > best_sim {
-                                    best_sim = s;
-                                    best_id = *fid;
+        std::thread::spawn(move || {
+            if let Some(age) = fod_wake_age {
+                // Screen-off FOD wake just happened: defer opening front camera for up to 850ms.
+                // If FOD unlocks normally, system_server cancels us -> 0 camera open, 0% CPU, 0 heat.
+                // If FOD fails/lifts, we fall through and unlock seamlessly with Face Unlock.
+                log_info(&format!(
+                    "authenticate deferred {FOD_DEFER_MS}ms due to active FOD wake (age={age}ms)"
+                ));
+                let defer_start = Instant::now();
+                while defer_start.elapsed() < Duration::from_millis(FOD_DEFER_MS) {
+                    if stop_for_thread.load(Ordering::Relaxed) {
+                        log_info("authenticate canceled during FOD defer (front camera skipped)");
+                        let _ = cb.onError(FaceError::CANCELED, 0);
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                if stop_for_thread.load(Ordering::Relaxed) {
+                    let _ = cb.onError(FaceError::CANCELED, 0);
+                    return;
+                }
+            }
+
+            let cam_res = open_camera_with_retry(None, stop_for_thread.clone(), || {
+                let matched_cb = matched.clone();
+                let streak_cb = streak.clone();
+                let stop_cb = stop_for_thread.clone();
+                let cb_frame = cb.clone();
+                let faces_cb = faces_arc.clone();
+                let last_check_cb = last_check.clone();
+                Box::new(move |frame| {
+                    if matched_cb.load(Ordering::Relaxed) || stop_cb.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let now = Instant::now();
+                    let mut lc = last_check_cb.lock().unwrap_or_else(|e| e.into_inner());
+                    if now.duration_since(*lc) < Duration::from_millis(140) {
+                        return;
+                    }
+                    *lc = now;
+                    drop(lc);
+
+                    match analyze_frame(frame, true) {
+                        DetectResult::Good(probe, live) => {
+                            let mut best_id = 0i32;
+                            let mut best_sim = -1.0f32;
+                            for (fid, list) in faces_cb.iter() {
+                                for t in list {
+                                    let s = cosine_similarity(&probe, t);
+                                    if s > best_sim {
+                                        best_sim = s;
+                                        best_id = *fid;
+                                    }
                                 }
                             }
-                        }
-                        log_info(&format!(
-                            "SFace auth face={best_id} sim={best_sim:.3}({thr:.2}) live={live:.2}"
-                        ));
-                        if best_id > 0 && best_sim >= thr {
-                            let s = streak_cb.fetch_add(1, Ordering::SeqCst) + 1;
-                            if s >= 2 && !matched_cb.swap(true, Ordering::SeqCst) {
-                                stop_cb.store(true, Ordering::SeqCst);
-                                let _ = cb_frame.onAuthenticationSucceeded(best_id, &empty_hat());
+                            log_info(&format!(
+                                "SFace auth face={best_id} sim={best_sim:.3}({thr:.2}) live={live:.2}"
+                            ));
+                            if best_id > 0 && best_sim >= thr {
+                                let s = streak_cb.fetch_add(1, Ordering::SeqCst) + 1;
+                                if s >= 2 && !matched_cb.swap(true, Ordering::SeqCst) {
+                                    stop_cb.store(true, Ordering::SeqCst);
+                                    let _ = cb_frame.onAuthenticationSucceeded(best_id, &empty_hat());
+                                }
+                            } else {
+                                streak_cb.store(0, Ordering::SeqCst);
                             }
-                        } else {
+                        }
+                        DetectResult::Spoof(p) => {
+                            log_info(&format!("auth blocked spoof (live={p:.2})"));
+                            streak_cb.store(0, Ordering::SeqCst);
+                        }
+                        _ => {
                             streak_cb.store(0, Ordering::SeqCst);
                         }
                     }
-                    DetectResult::Spoof(p) => {
-                        log_info(&format!("auth blocked spoof (live={p:.2})"));
-                        streak_cb.store(0, Ordering::SeqCst);
-                    }
-                    _ => {
-                        streak_cb.store(0, Ordering::SeqCst);
-                    }
-                }
-            })
-        });
+                })
+            });
 
-        match cam_res {
-            Ok(cam) => {
-                *ACTIVE_CAM.lock().unwrap_or_else(|e| e.into_inner()) = Some(cam);
-                std::thread::spawn(move || {
+            match cam_res {
+                Ok(cam) => {
+                    *ACTIVE_CAM.lock().unwrap_or_else(|e| e.into_inner()) = Some(cam);
                     let start = Instant::now();
                     while !stop_bg.load(Ordering::Relaxed)
                         && !matched.load(Ordering::Relaxed)
@@ -449,13 +490,13 @@ impl ISession for FaceSession {
                             let _ = cb.onAuthenticationFailed();
                         }
                     }
-                });
+                }
+                Err(e) => {
+                    log_err(&format!("auth camera start failed: {e}"));
+                    let _ = cb.onError(FaceError::HW_UNAVAILABLE, 0);
+                }
             }
-            Err(e) => {
-                log_err(&format!("auth camera start failed: {e}"));
-                let _ = self.cb.onError(FaceError::HW_UNAVAILABLE, 0);
-            }
-        }
+        });
 
         Ok(BnCancellationSignal::new_binder(CancelSignal { stop }))
     }
