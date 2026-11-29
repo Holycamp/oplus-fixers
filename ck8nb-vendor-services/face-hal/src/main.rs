@@ -204,7 +204,7 @@ impl ISession for FaceSession {
         ));
         release_active_camera();
         let stop = Arc::new(AtomicBool::new(false));
-        *ACTIVE_STOP.lock().unwrap() = Some(stop.clone());
+        *ACTIVE_STOP.lock().unwrap_or_else(|e| e.into_inner()) = Some(stop.clone());
 
         if !init_neural_models() {
             log_err("enroll aborted: /vendor/etc/ck8nb_face/sface.onnx not loaded");
@@ -239,7 +239,7 @@ impl ISession for FaceSession {
                     return;
                 }
                 let now = Instant::now();
-                let mut ls = last_sample_cb.lock().unwrap();
+                let mut ls = last_sample_cb.lock().unwrap_or_else(|e| e.into_inner());
                 if now.duration_since(*ls) < Duration::from_millis(220) {
                     return;
                 }
@@ -247,7 +247,7 @@ impl ISession for FaceSession {
                     DetectResult::Good(emb, live) => {
                         *ls = now;
                         drop(ls);
-                        let mut vec = samples_cb.lock().unwrap();
+                        let mut vec = samples_cb.lock().unwrap_or_else(|e| e.into_inner());
                         if vec.len() < ENROLL_SAMPLES {
                             vec.push(emb);
                             let count = vec.len();
@@ -280,7 +280,7 @@ impl ISession for FaceSession {
                     }
                     other => {
                         drop(ls);
-                        let mut lh = last_hint_cb.lock().unwrap();
+                        let mut lh = last_hint_cb.lock().unwrap_or_else(|e| e.into_inner());
                         if now.duration_since(*lh) >= Duration::from_millis(450) {
                             *lh = now;
                             if let DetectResult::Spoof(p) = other {
@@ -303,12 +303,12 @@ impl ISession for FaceSession {
 
         match cam_res {
             Ok(cam) => {
-                *ACTIVE_CAM.lock().unwrap() = Some(cam);
+                *ACTIVE_CAM.lock().unwrap_or_else(|e| e.into_inner()) = Some(cam);
                 std::thread::spawn(move || {
                     let start = Instant::now();
                     while !stop_bg.load(Ordering::Relaxed)
                         && !done.load(Ordering::Relaxed)
-                        && start.elapsed() < Duration::from_secs(25)
+                        && start.elapsed() < Duration::from_secs(20)
                     {
                         std::thread::sleep(Duration::from_millis(35));
                     }
@@ -344,7 +344,7 @@ impl ISession for FaceSession {
         log_info(&format!("ISession::authenticate user={} op={operationId}", self.user_id));
         release_active_camera();
         let stop = Arc::new(AtomicBool::new(false));
-        *ACTIVE_STOP.lock().unwrap() = Some(stop.clone());
+        *ACTIVE_STOP.lock().unwrap_or_else(|e| e.into_inner()) = Some(stop.clone());
 
         if !init_neural_models() {
             let _ = self.cb.onError(FaceError::HW_UNAVAILABLE, 0);
@@ -377,8 +377,8 @@ impl ISession for FaceSession {
                     return;
                 }
                 let now = Instant::now();
-                let mut lc = last_check_cb.lock().unwrap();
-                if now.duration_since(*lc) < Duration::from_millis(80) {
+                let mut lc = last_check_cb.lock().unwrap_or_else(|e| e.into_inner());
+                if now.duration_since(*lc) < Duration::from_millis(140) {
                     return;
                 }
                 *lc = now;
@@ -423,12 +423,12 @@ impl ISession for FaceSession {
 
         match cam_res {
             Ok(cam) => {
-                *ACTIVE_CAM.lock().unwrap() = Some(cam);
+                *ACTIVE_CAM.lock().unwrap_or_else(|e| e.into_inner()) = Some(cam);
                 std::thread::spawn(move || {
                     let start = Instant::now();
                     while !stop_bg.load(Ordering::Relaxed)
                         && !matched.load(Ordering::Relaxed)
-                        && start.elapsed() < Duration::from_secs(5)
+                        && start.elapsed() < Duration::from_millis(3500)
                     {
                         std::thread::sleep(Duration::from_millis(30));
                     }
