@@ -263,7 +263,10 @@ fn send_full_hbm_uevent() {
 
 fn announce_hbm_direct() {
     std::thread::spawn(|| {
-        for delay in [4u64, 18, 33] {
+        // 4, 22, 55ms for instant Screen-On / Fullscreen AOD;
+        // 120, 200, 280ms catch cold wake on No AOD / Normal AOD / Seamless AOD once Keyguard starts GF_HAL.
+        // Stops immediately the moment finger lifts or unlocks (DOWN == false).
+        for delay in [4u64, 18, 33, 65, 80, 80] {
             std::thread::sleep(std::time::Duration::from_millis(delay));
             if DOWN.load(Ordering::SeqCst) && LIT.load(Ordering::SeqCst) {
                 send_full_hbm_uevent();
