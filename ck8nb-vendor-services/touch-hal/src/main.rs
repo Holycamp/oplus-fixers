@@ -219,10 +219,6 @@ impl IOplusTouch for TouchHal {
         Ok(if ok { 0 } else { -1 })
     }
 
-    fn touchReadNodeFileOneWay(&self, _d: i32, _flag: i32) -> BinderResult<()> {
-        Ok(())
-    }
-
     fn touchWriteBtInfo(&self, _d: i32, _flag: i32, _info: &str) -> BinderResult<i32> {
         Ok(0)
     }
