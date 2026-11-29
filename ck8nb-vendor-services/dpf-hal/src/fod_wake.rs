@@ -51,8 +51,8 @@ fn ensure_uinput_device(guard: &mut Option<std::fs::File>) -> bool {
     };
     let fd = f.as_raw_fd();
     unsafe {
-        libc::ioctl(fd, UI_SET_EVBIT, EV_KEY as libc::c_int);
-        libc::ioctl(fd, UI_SET_KEYBIT, KEY_WAKEUP as libc::c_int);
+        libc::ioctl(fd, UI_SET_EVBIT as _, EV_KEY as libc::c_int);
+        libc::ioctl(fd, UI_SET_KEYBIT as _, KEY_WAKEUP as libc::c_int);
     }
 
     let mut dev = UinputUserDev {
@@ -80,7 +80,7 @@ fn ensure_uinput_device(guard: &mut Option<std::fs::File>) -> bool {
         return false;
     }
     unsafe {
-        if libc::ioctl(fd, UI_DEV_CREATE) < 0 {
+        if libc::ioctl(fd, UI_DEV_CREATE as _) < 0 {
             return false;
         }
     }

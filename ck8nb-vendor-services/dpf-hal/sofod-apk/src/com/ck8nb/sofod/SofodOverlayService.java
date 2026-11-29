@@ -70,7 +70,6 @@ public class SofodOverlayService extends AccessibilityService {
         mainHandler = new Handler(Looper.getMainLooper());
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
         curtainView = new SofodCurtainView(this);
-        curtainView.setVisibility(View.GONE);
 
         lp = new WindowManager.LayoutParams(
                 WindowManager.LayoutParams.MATCH_PARENT,
@@ -84,6 +83,7 @@ public class SofodOverlayService extends AccessibilityService {
                 PixelFormat.OPAQUE
         );
         lp.gravity = Gravity.TOP | Gravity.START;
+        lp.alpha = 0f;
         lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
 
         try {
@@ -124,15 +124,24 @@ public class SofodOverlayService extends AccessibilityService {
     private void showCurtain() {
         if (!attached || curtainView == null) return;
         mainHandler.removeCallbacks(autoHideTask);
-        curtainView.setVisibility(View.VISIBLE);
-        curtainView.invalidate();
+        setCurtainAlpha(1f);
         mainHandler.postDelayed(autoHideTask, AUTO_HIDE_MS);
     }
 
     private void hideCurtain() {
         if (!attached || curtainView == null) return;
         mainHandler.removeCallbacks(autoHideTask);
-        curtainView.setVisibility(View.GONE);
+        setCurtainAlpha(0f);
+    }
+
+    private void setCurtainAlpha(float a) {
+        if (lp.alpha == a) return;
+        lp.alpha = a;
+        try {
+            wm.updateViewLayout(curtainView, lp);
+        } catch (Throwable t) {
+            Log.e(TAG, "updateViewLayout failed", t);
+        }
     }
 
     @Override

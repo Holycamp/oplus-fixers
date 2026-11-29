@@ -112,6 +112,16 @@ static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
 static RETRY_PENDING: AtomicBool = AtomicBool::new(false);
 static LAST_WAKE_MS: AtomicU64 = AtomicU64::new(0);
 
+static DOWN_AT_MS: AtomicU64 = AtomicU64::new(0);
+
+/// One short line per FOD step, timed from finger-down, so a single logcat paste shows
+/// where the time goes (`logcat | grep FodTrace`).
+fn trace(step: &str) {
+    let t0 = DOWN_AT_MS.load(Ordering::Relaxed);
+    let dt = if t0 == 0 { 0 } else { now_ms().saturating_sub(t0) };
+    logging::info(&format!("FodTrace +{dt}ms {step}"));
+}
+
 fn now_ms() -> u64 {
     static BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     BASE.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
@@ -246,6 +256,7 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 fn trigger_hbm_now() {
     if DOWN.load(Ordering::SeqCst) && !LIT.swap(true, Ordering::SeqCst) {
         if hbm(true) {
+            trace("hbm=1 written");
             announce_hbm_direct();
         } else {
             LIT.store(false, Ordering::SeqCst);
@@ -257,8 +268,8 @@ fn start_panel_wake() {
     if !WAKE_PENDING.swap(true, Ordering::SeqCst) {
         LAST_WAKE_MS.store(now_ms(), Ordering::SeqCst);
         notify_sofod_overlay(true);
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        fod_wake::inject_wakeup();
+        let ok = fod_wake::inject_wakeup();
+        trace(if ok { "wake injected" } else { "wake inject FAILED" });
         std::thread::spawn(|| {
             std::thread::sleep(std::time::Duration::from_millis(120));
             if WAKE_PENDING.swap(false, Ordering::SeqCst) {
@@ -269,6 +280,13 @@ fn start_panel_wake() {
 }
 
 fn handle_fod_down() {
+    DOWN_AT_MS.store(now_ms(), Ordering::Relaxed);
+    trace(&format!(
+        "finger down off={} doze={} armed={}",
+        SCREEN_OFF.load(Ordering::Relaxed),
+        IN_DOZE.load(Ordering::Relaxed),
+        armed()
+    ));
     boost_cpu_for_fod();
     if SCREEN_OFF.load(Ordering::SeqCst) || IN_DOZE.load(Ordering::SeqCst) {
         DOWN.store(true, Ordering::SeqCst);
@@ -284,12 +302,41 @@ fn handle_fod_down() {
 }
 
 fn handle_fod_up() {
+    trace("finger up");
     DOWN.store(false, Ordering::SeqCst);
     WAKE_PENDING.store(false, Ordering::SeqCst);
     notify_sofod_overlay(false);
     if LIT.swap(false, Ordering::SeqCst) {
         let _ = hbm(false);
     }
+}
+
+const EVIOCSMASK: libc::c_ulong = 0x4010_4593;
+const EVIOCGABS_X: libc::c_ulong = 0x8018_4540 + ABS_MT_POSITION_X as libc::c_ulong;
+const EVIOCGABS_Y: libc::c_ulong = 0x8018_4540 + ABS_MT_POSITION_Y as libc::c_ulong;
+
+#[repr(C)]
+struct InputMask {
+    ty: u32,
+    codes_size: u32,
+    codes_ptr: u64,
+}
+
+/// Ask the kernel to deliver only EV_KEY events on this fd. A finger sliding over the
+/// screen otherwise produces hundreds of ABS/SYN events per second, each one waking this
+/// high-priority thread for nothing. Returns false on kernels without EVIOCSMASK (the
+/// caller then keeps the old read-everything behaviour).
+fn mask_to_keys_only(fd: i32) -> bool {
+    let types: [u8; 1] = [1 << EV_KEY]; // bit 1 = EV_KEY; mask "type 0" selects event types
+    let m = InputMask { ty: 0, codes_size: types.len() as u32, codes_ptr: types.as_ptr() as u64 };
+    unsafe { libc::ioctl(fd, EVIOCSMASK as _, &m as *const InputMask) == 0 }
+}
+
+/// Current value of an ABS axis straight from the driver (used instead of streaming ABS).
+fn read_abs(fd: i32, req: libc::c_ulong) -> Option<i32> {
+    let mut info = [0i32; 6];
+    let r = unsafe { libc::ioctl(fd, req as _, info.as_mut_ptr()) };
+    if r == 0 { Some(info[0]) } else { None }
 }
 
 fn find_touch_evdev() -> String {
@@ -330,7 +377,11 @@ fn evdev_fod_watch() {
                 continue;
             }
         };
-        logging::info(&format!("evdev FOD+AOD-DT2W watch running on {path}"));
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&f);
+        let masked = mask_to_keys_only(fd);
+        logging::info(&format!(
+            "evdev FOD+AOD-DT2W watch running on {path} (kernel key-only mask: {masked})"
+        ));
         let mut buf = vec![0u8; ev_size * 16];
         loop {
             match f.read(&mut buf) {
@@ -361,6 +412,10 @@ fn evdev_fod_watch() {
                                 } else if ev.code == BTN_TOUCH && ev.value == 1 {
                                     // Software DT2W on Full-Screen AOD when FocalTech stays in active touch mode
                                     if IN_DOZE.load(Ordering::Relaxed) && !DOWN.load(Ordering::Relaxed) {
+                                        if masked {
+                                            if let Some(x) = read_abs(fd, EVIOCGABS_X) { cur_x = x; }
+                                            if let Some(y) = read_abs(fd, EVIOCGABS_Y) { cur_y = y; }
+                                        }
                                         let t = now_ms();
                                         let dt = t.saturating_sub(last_tap_ms);
                                         let dx = (cur_x - last_tap_x).abs();
@@ -389,8 +444,9 @@ fn evdev_fod_watch() {
 }
 
 fn fod_watch() {
+    // Wakes for every kernel log line, so it must not outrank the UI. -5 is plenty for ~ms latency.
     unsafe {
-        libc::setpriority(libc::PRIO_PROCESS, 0, -15);
+        libc::setpriority(libc::PRIO_PROCESS, 0, -5);
     }
     loop {
         let mut f = match std::fs::File::open("/dev/kmsg") {
@@ -433,6 +489,9 @@ fn fod_watch() {
                     }
 
                     if is_panel_ready {
+                        if DOWN.load(Ordering::Relaxed) {
+                            trace("panel ready");
+                        }
                         IN_DOZE.store(false, Ordering::SeqCst);
                         SCREEN_OFF.store(false, Ordering::SeqCst);
                         arm();
@@ -442,6 +501,9 @@ fn fod_watch() {
                     }
 
                     if is_hbm && contains_bytes(msg, b"skip set hbm node") {
+                        if DOWN.load(Ordering::Relaxed) {
+                            trace("driver skipped hbm (panel not ready)");
+                        }
                         LIT.store(false, Ordering::SeqCst);
                         if DOWN.load(Ordering::SeqCst) {
                             let since_wake = now_ms().saturating_sub(LAST_WAKE_MS.load(Ordering::SeqCst));
