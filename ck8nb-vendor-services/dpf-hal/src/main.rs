@@ -64,6 +64,39 @@ fn stop_cpu_boost() {
     BOOST_STOP.store(true, Ordering::SeqCst);
 }
 
+const BOOST_POLICIES: [&str; 2] = [
+    "/sys/devices/system/cpu/cpufreq/policy4",
+    "/sys/devices/system/cpu/cpufreq/policy7",
+];
+
+fn set_big_cores_boost(enable: bool, saved: &[(String, String, String)]) {
+    for (min_path, orig_min, max_freq) in saved {
+        let val = if enable { max_freq.as_str() } else { orig_min.as_str() };
+        let _ = std::fs::write(min_path, val);
+    }
+}
+
+fn saved_policy_freqs() -> &'static Vec<(String, String, String)> {
+    static FREQS: std::sync::OnceLock<Vec<(String, String, String)>> = std::sync::OnceLock::new();
+    FREQS.get_or_init(|| {
+        let mut out = Vec::new();
+        for dir in BOOST_POLICIES {
+            let min_path = format!("{dir}/scaling_min_freq");
+            let max_path = format!("{dir}/cpuinfo_max_freq");
+            if let (Ok(orig_min), Ok(max_freq)) =
+                (std::fs::read_to_string(&min_path), std::fs::read_to_string(&max_path))
+            {
+                let orig = orig_min.trim().to_string();
+                let maxf = max_freq.trim().to_string();
+                if !orig.is_empty() && !maxf.is_empty() {
+                    out.push((min_path, orig, maxf));
+                }
+            }
+        }
+        out
+    })
+}
+
 fn boost_cpu_for_fod() {
     static BOOST_ACTIVE: AtomicBool = AtomicBool::new(false);
     BOOST_STOP.store(false, Ordering::SeqCst);
@@ -71,6 +104,8 @@ fn boost_cpu_for_fod() {
         return;
     }
     std::thread::spawn(|| {
+        let freqs = saved_policy_freqs();
+        set_big_cores_boost(true, freqs);
         unsafe {
             let fd = libc::open(
                 b"/dev/cpu_dma_latency\0".as_ptr() as *const libc::c_char,
@@ -79,16 +114,19 @@ fn boost_cpu_for_fod() {
             if fd >= 0 {
                 let zero: i32 = 0;
                 let _ = libc::write(fd, &zero as *const i32 as *const libc::c_void, 4);
-                // Release immediately once finger lifts or unlock completes (max 220ms)
-                for _ in 0..22 {
-                    if BOOST_STOP.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            // Hold turbo ONLY during active FOD unlock (max 280ms, releases early on finger-up)
+            for _ in 0..28 {
+                if BOOST_STOP.load(Ordering::Relaxed) {
+                    break;
                 }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if fd >= 0 {
                 libc::close(fd);
             }
         }
+        set_big_cores_boost(false, freqs);
         BOOST_ACTIVE.store(false, Ordering::SeqCst);
     });
 }
@@ -224,11 +262,8 @@ fn send_full_hbm_uevent() {
 }
 
 fn announce_hbm_direct() {
+    send_full_hbm_uevent();
     std::thread::spawn(|| {
-        std::thread::sleep(std::time::Duration::from_millis(2));
-        if DOWN.load(Ordering::SeqCst) && LIT.load(Ordering::SeqCst) {
-            send_full_hbm_uevent();
-        }
         std::thread::sleep(std::time::Duration::from_millis(16));
         if DOWN.load(Ordering::SeqCst) && LIT.load(Ordering::SeqCst) {
             send_full_hbm_uevent();
@@ -561,7 +596,7 @@ fn evdev_fod_watch() {
 
 fn fod_watch() {
     unsafe {
-        libc::setpriority(libc::PRIO_PROCESS, 0, -8);
+        libc::setpriority(libc::PRIO_PROCESS, 0, -14);
     }
     loop {
         let mut f = match std::fs::File::open("/dev/kmsg") {
@@ -699,6 +734,7 @@ fn main() {
     logging::init();
     logging::init_rsbinder_logger();
     init_fast_fds();
+    let _ = saved_policy_freqs();
     if let Err(e) = ProcessState::init_default() {
         logging::error(&format!("binder init failed: {e:?}"));
         std::process::exit(1);
