@@ -1,12 +1,15 @@
-// CK8nB Ultra-Fast FOD/SOFOD + Full-Screen AOD DT2W & Drawing Gestures (O/V/M/W) HAL
+// CK8nB Instant FOD/SOFOD + Full-Screen AOD DT2W & Drawing Gestures (O/V/M/W) HAL
 // Target: Tecno Camon 20s Pro 5G (MT6891 / NT37703 / Goodix optical UDFPS / FocalTech mtk-tpd).
-// Zero idle CPU & full deep sleep:
-//   - All threads block in kernel read()/binder wait when idle (0.0% CPU).
-//   - Instant-release /dev/cpu_dma_latency boost (releases on finger-up / unlock, max 220ms).
-//   - Active SOFOD HBM wake probe (22/36/56/86ms) so HBM lights up the instant DOZE exits
-//     without waiting for /dev/kmsg printk buffering.
-//   - 2ms + 16ms direct FULL_HBM_SET Netlink uevent for fastest Goodix capture start.
-//   - Full-Screen AOD DT2W + O/V/M/W software recognizer (active ONLY while IN_DOZE == true).
+// Key Fixes from Live Device `dmesg` Analysis:
+//   1. Fixes SOFOD 928ms hang: NEVER fires premature HBM during `panel_doze_disable begin..end`
+//      (which previously set LIT=true before panel_doze_disable finished and dropped the real HBM!).
+//      Instead, wakes cleanly and forces HBM + 2ms/16ms FULL_HBM_SET the exact millisecond
+//      `panel_doze_disable end` / `lcm_prepare end` completes.
+//   2. Fixes Screen-On FOD misses alongside Xia `OPlus-Brightness-Adaptor v7@1.2`:
+//      Always responds to `EV_KEY 195` (`fod finger down`) without waiting on an `IDisplayPanelFeature`
+//      `id=22/28` arm window (since Xia owns `IDisplayPanelFeature/default` when co-installed).
+//   3. Strictly zero idle CPU & full deep sleep (instant-release `/dev/cpu_dma_latency`, max 220ms).
+//   4. Full-Screen AOD DT2W + O/V/M/W software gesture recognizer (active ONLY while `IN_DOZE == true`).
 mod bindings;
 mod fod_wake;
 mod gfpatch;
@@ -102,11 +105,9 @@ fn hbm(on: bool) -> bool {
     std::fs::write(HBM_NODE, b).is_ok()
 }
 
-const ARM_MS: u64 = 60_000;
 static SCREEN_OFF: AtomicBool = AtomicBool::new(false);
 static IN_DOZE: AtomicBool = AtomicBool::new(false);
-static FOD_SHOWN: AtomicBool = AtomicBool::new(false);
-static ARMED_UNTIL: AtomicU64 = AtomicU64::new(0);
+static DOZE_DISABLING: AtomicBool = AtomicBool::new(false);
 static DOWN: AtomicBool = AtomicBool::new(false);
 static LIT: AtomicBool = AtomicBool::new(false);
 static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
@@ -122,15 +123,6 @@ fn unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
-}
-fn arm() {
-    ARMED_UNTIL.store(now_ms() + ARM_MS, Ordering::SeqCst);
-}
-fn disarm() {
-    ARMED_UNTIL.store(0, Ordering::SeqCst);
-}
-fn armed() -> bool {
-    FOD_SHOWN.load(Ordering::SeqCst) || now_ms() < ARMED_UNTIL.load(Ordering::SeqCst)
 }
 
 const SERVICE_NAME: &str = "vendor.oplus.hardware.displaypanelfeature.IDisplayPanelFeature/default";
@@ -164,30 +156,27 @@ impl IDisplayPanelFeature for Dpf {
         match id {
             22 | 23 => {
                 if v0 != 0 {
-                    FOD_SHOWN.store(true, Ordering::SeqCst);
-                    arm();
                     if DOWN.load(Ordering::SeqCst)
                         && !SCREEN_OFF.load(Ordering::SeqCst)
                         && !IN_DOZE.load(Ordering::SeqCst)
+                        && !DOZE_DISABLING.load(Ordering::SeqCst)
                     {
                         trigger_hbm_now();
                     }
                 } else {
-                    FOD_SHOWN.store(false, Ordering::SeqCst);
-                    disarm();
                     stop_cpu_boost();
                 }
                 return Err(StatusCode::UnknownTransaction.into());
             }
             28 => {
-                if v0 != 0 {
-                    FOD_SHOWN.store(true, Ordering::SeqCst);
-                    arm();
-                    if !SCREEN_OFF.load(Ordering::SeqCst) && !IN_DOZE.load(Ordering::SeqCst) {
-                        DOWN.store(true, Ordering::SeqCst);
-                        boost_cpu_for_fod();
-                        trigger_hbm_now();
-                    }
+                if v0 != 0
+                    && !SCREEN_OFF.load(Ordering::SeqCst)
+                    && !IN_DOZE.load(Ordering::SeqCst)
+                    && !DOZE_DISABLING.load(Ordering::SeqCst)
+                {
+                    DOWN.store(true, Ordering::SeqCst);
+                    boost_cpu_for_fod();
+                    trigger_hbm_now();
                 }
                 return Err(StatusCode::UnknownTransaction.into());
             }
@@ -257,6 +246,9 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 
 #[inline]
 fn trigger_hbm_now() {
+    if DOZE_DISABLING.load(Ordering::SeqCst) {
+        return;
+    }
     if DOWN.load(Ordering::SeqCst) && !LIT.swap(true, Ordering::SeqCst) {
         if hbm(true) {
             announce_hbm_direct();
@@ -266,22 +258,30 @@ fn trigger_hbm_now() {
     }
 }
 
-/// Wakes panel from DOZE/sleep and actively probes HBM at 22/36/56/86ms so HBM lights up
-/// the exact millisecond NT37703 exits DOZE without waiting for `/dev/kmsg` buffering.
+/// Forces HBM ON + fresh `FULL_HBM_SET` uevents unconditionally once `panel_doze_disable end` completes.
+#[inline]
+fn force_hbm_after_wake() {
+    if DOWN.load(Ordering::SeqCst) {
+        LIT.store(false, Ordering::SeqCst);
+        trigger_hbm_now();
+    }
+}
+
+/// Wakes panel from DOZE/sleep cleanly without spamming `lcm_hbm_state` while the DRM driver is waking.
+/// `panel_doze_disable end` / `lcm_prepare end` in `fod_watch()` triggers HBM the instant wake completes;
+/// the 160ms fallback only fires if a kernel event was missed.
 fn start_panel_wake() {
     if !WAKE_PENDING.swap(true, Ordering::SeqCst) {
         LAST_WAKE_MS.store(now_ms(), Ordering::SeqCst);
         std::thread::spawn(|| {
             fod_wake::inject_wakeup();
-            for delay in [22u64, 14, 20, 30] {
-                std::thread::sleep(std::time::Duration::from_millis(delay));
-                if !DOWN.load(Ordering::SeqCst) || LIT.load(Ordering::SeqCst) {
-                    WAKE_PENDING.store(false, Ordering::SeqCst);
-                    return;
-                }
-                trigger_hbm_now();
+            std::thread::sleep(std::time::Duration::from_millis(160));
+            if WAKE_PENDING.swap(false, Ordering::SeqCst) && DOWN.load(Ordering::SeqCst) {
+                DOZE_DISABLING.store(false, Ordering::SeqCst);
+                IN_DOZE.store(false, Ordering::SeqCst);
+                SCREEN_OFF.store(false, Ordering::SeqCst);
+                force_hbm_after_wake();
             }
-            WAKE_PENDING.store(false, Ordering::SeqCst);
         });
     }
 }
@@ -290,13 +290,12 @@ fn handle_fod_down() {
     boost_cpu_for_fod();
     if SCREEN_OFF.load(Ordering::SeqCst) || IN_DOZE.load(Ordering::SeqCst) {
         DOWN.store(true, Ordering::SeqCst);
-        arm();
         start_panel_wake();
-    } else if WAKE_PENDING.load(Ordering::SeqCst) {
+    } else if WAKE_PENDING.load(Ordering::SeqCst) || DOZE_DISABLING.load(Ordering::SeqCst) {
         DOWN.store(true, Ordering::SeqCst);
-    } else if armed() {
+    } else {
+        // Screen is awake: fire HBM immediately (no IDisplayPanelFeature arm gate needed)
         DOWN.store(true, Ordering::SeqCst);
-        arm();
         trigger_hbm_now();
     }
 }
@@ -331,7 +330,6 @@ fn recognize_aod_gesture(pts: &[(i32, i32)]) -> Option<u32> {
         return None;
     }
 
-    // 1. Check Circle ('O' -> id 6)
     let mut path_len: f32 = 0.0;
     let mut angle_sum: f32 = 0.0;
     let mut prev_ang: Option<f32> = None;
@@ -358,7 +356,6 @@ fn recognize_aod_gesture(pts: &[(i32, i32)]) -> Option<u32> {
         return Some(6); // O -> Circle (Camera)
     }
 
-    // 2. Vertical direction segments with 65px hysteresis for V, W, M
     let mut dirs: Vec<i8> = Vec::new();
     let mut anchor_y = pts[0].1;
     let mut cur_dir: i8 = 0;
@@ -440,7 +437,7 @@ fn find_touch_evdev() -> String {
 }
 
 /// Direct `mtk-tpd` evdev watcher:
-/// 1. Catches `EV_KEY 195` (`0x00c3`) FOD down/up faster than `/dev/kmsg`.
+/// 1. Catches `EV_KEY 195` (`0x00c3`) FOD down/up with zero kmsg latency.
 /// 2. Catches DT2W + O/V/M/W drawing gestures during Full-Screen AOD (`IN_DOZE == true`).
 /// 3. Skips all `EV_ABS` processing when awake (`!IN_DOZE`) for 0% UI/gaming overhead.
 fn evdev_fod_watch() {
@@ -564,7 +561,7 @@ fn evdev_fod_watch() {
 
 fn fod_watch() {
     unsafe {
-        libc::setpriority(libc::PRIO_PROCESS, 0, -4);
+        libc::setpriority(libc::PRIO_PROCESS, 0, -8);
     }
     loop {
         let mut f = match std::fs::File::open("/dev/kmsg") {
@@ -576,7 +573,7 @@ fn fod_watch() {
             }
         };
         unsafe { lseek_end(&f) };
-        logging::info("fod watch running (kmsg + evdev + Full-Screen AOD DT2W/Gestures)");
+        logging::info("fod watch running (clean post-doze HBM + instant screen-on FOD)");
         let mut buf = vec![0u8; 8192];
         loop {
             match f.read(&mut buf) {
@@ -594,46 +591,51 @@ fn fod_watch() {
                     let is_fod = contains_bytes(msg, b"fod finger ");
                     let is_mode = contains_bytes(msg, b"core mode change");
                     let is_doze_on = contains_bytes(msg, b"panel_doze_enable");
+                    let is_doze_dis_begin = contains_bytes(msg, b"panel_doze_disable begin");
                     let is_doze_off = contains_bytes(msg, b"panel_doze_disable end");
                     let is_lcm_wake = contains_bytes(msg, b"lcm_prepare end");
-                    let is_bl_on = contains_bytes(msg, b"lcm_setbacklight_cmdq level =")
-                        && !contains_bytes(msg, b"level = 0");
-                    if !is_hbm && !is_fod && !is_mode && !is_doze_on && !is_doze_off && !is_lcm_wake && !is_bl_on {
+                    if !is_hbm
+                        && !is_fod
+                        && !is_mode
+                        && !is_doze_on
+                        && !is_doze_dis_begin
+                        && !is_doze_off
+                        && !is_lcm_wake
+                    {
                         continue;
                     }
 
                     if is_doze_on {
                         IN_DOZE.store(true, Ordering::SeqCst);
                         SCREEN_OFF.store(true, Ordering::SeqCst);
+                        DOZE_DISABLING.store(false, Ordering::SeqCst);
+                    }
+
+                    if is_doze_dis_begin {
+                        DOZE_DISABLING.store(true, Ordering::SeqCst);
                     }
 
                     if is_doze_off || is_lcm_wake {
-                        let was_off = SCREEN_OFF.swap(false, Ordering::SeqCst)
-                            || IN_DOZE.swap(false, Ordering::SeqCst);
-                        if was_off {
-                            arm();
-                        }
-                        if WAKE_PENDING.swap(false, Ordering::SeqCst) {
-                            trigger_hbm_now();
-                        }
-                    } else if is_bl_on && WAKE_PENDING.swap(false, Ordering::SeqCst) {
-                        IN_DOZE.store(false, Ordering::SeqCst);
+                        DOZE_DISABLING.store(false, Ordering::SeqCst);
                         SCREEN_OFF.store(false, Ordering::SeqCst);
-                        arm();
-                        trigger_hbm_now();
+                        IN_DOZE.store(false, Ordering::SeqCst);
+                        WAKE_PENDING.store(false, Ordering::SeqCst);
+                        // Panel is now 100% awake: force HBM ON + fresh FULL_HBM_SET immediately
+                        force_hbm_after_wake();
                     }
 
                     if is_hbm && contains_bytes(msg, b"skip set hbm node") {
                         LIT.store(false, Ordering::SeqCst);
-                        if DOWN.load(Ordering::SeqCst) {
-                            let since_wake = now_ms().saturating_sub(LAST_WAKE_MS.load(Ordering::SeqCst));
-                            if since_wake > 200 && !WAKE_PENDING.load(Ordering::SeqCst) {
+                        if DOWN.load(Ordering::SeqCst) && !DOZE_DISABLING.load(Ordering::SeqCst) {
+                            let since_wake =
+                                now_ms().saturating_sub(LAST_WAKE_MS.load(Ordering::SeqCst));
+                            if since_wake > 220 && !WAKE_PENDING.load(Ordering::SeqCst) {
                                 start_panel_wake();
                             } else if !WAKE_PENDING.load(Ordering::SeqCst)
                                 && !RETRY_PENDING.swap(true, Ordering::SeqCst)
                             {
                                 std::thread::spawn(|| {
-                                    std::thread::sleep(std::time::Duration::from_millis(6));
+                                    std::thread::sleep(std::time::Duration::from_millis(8));
                                     RETRY_PENDING.store(false, Ordering::SeqCst);
                                     trigger_hbm_now();
                                 });
@@ -657,11 +659,12 @@ fn fod_watch() {
                             let off = !new_mode.contains("TRAN_ACTIVE_MODE");
                             if off {
                                 SCREEN_OFF.store(true, Ordering::SeqCst);
-                            } else if !IN_DOZE.load(Ordering::SeqCst) {
+                            } else if !IN_DOZE.load(Ordering::SeqCst)
+                                && !DOZE_DISABLING.load(Ordering::SeqCst)
+                            {
                                 SCREEN_OFF.store(false, Ordering::SeqCst);
-                                arm();
                                 if WAKE_PENDING.swap(false, Ordering::SeqCst) {
-                                    trigger_hbm_now();
+                                    force_hbm_after_wake();
                                 }
                             }
                         }
@@ -696,7 +699,6 @@ fn main() {
     logging::init();
     logging::init_rsbinder_logger();
     init_fast_fds();
-    arm();
     if let Err(e) = ProcessState::init_default() {
         logging::error(&format!("binder init failed: {e:?}"));
         std::process::exit(1);
