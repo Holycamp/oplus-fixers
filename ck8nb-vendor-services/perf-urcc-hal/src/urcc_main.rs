@@ -1,10 +1,10 @@
 //! Clean, zero-CPU-idle Rust AIDL HAL for `vendor.oplus.hardware.urcc.IUrcc/default` (V1).
-//! Responds with valid AIDL `STATUS_OK` + typed zero replies and proper `getInterfaceVersion`/`Hash`
-//! so ColorOS URCC / Athena / Performance Manager never stalls or drains CPU retrying dead calls.
+//! Handles INTERFACE_TRANSACTION / PING_TRANSACTION / getInterfaceVersion / getInterfaceHash cleanly
+//! so servicemanager reports `[vendor.oplus.hardware.urcc.IUrcc]` and URCC / Performance Booster work.
 
 use rsbinder::{
     hub, Binder, Interface, Parcel, ProcessState, Result as BinderResult, Stability, StatusCode,
-    TransactionCode, FIRST_CALL_TRANSACTION,
+    TransactionCode, FIRST_CALL_TRANSACTION, INTERFACE_TRANSACTION, PING_TRANSACTION,
 };
 use std::ffi::CString;
 use std::io::Write;
@@ -49,6 +49,11 @@ impl rsbinder::Remotable for UrccService {
         reply: &mut Parcel,
     ) -> BinderResult<()> {
         match code {
+            INTERFACE_TRANSACTION => {
+                reply.write(DESCRIPTOR)?;
+                Ok(())
+            }
+            PING_TRANSACTION => Ok(()),
             TX_GET_INTERFACE_VERSION => {
                 reply.write(&0i32)?;
                 reply.write(&INTERFACE_VERSION)?;

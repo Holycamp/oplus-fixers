@@ -1,24 +1,26 @@
-// CK8nB Max-Speed FOD + Full-Screen AOD DT2W + DisplayPanelFeature HAL (MT6891 / NT37703 / Goodix).
-// Fixes BOTH Full-Screen AOD touch (DT2W) AND Full-Screen AOD SOFOD speed:
-//   1. Tracks `IN_DOZE` from `panel_doze_enable` / `panel_doze_disable end` (not just FocalTech
-//      `core mode change`, because on Full-Screen AOD FocalTech stays in active touch mode!).
-//   2. Software DT2W in `evdev_fod_watch` during Full-Screen AOD (`IN_DOZE == true`): catches
-//      two `BTN_TOUCH` taps within 400ms & 150px on `/dev/input/eventN` and fires `KEY_WAKEUP`.
-//   3. Zero `/dev/kmsg` round-trip for HBM->uevent (`pwrite` to pre-opened HBM FD -> 8ms uevent
-//      + 22ms backup), PM QoS `/dev/cpu_dma_latency = 0` for 400ms, nice -15 evdev/kmsg threads.
-//   4. Boot-armed + `set id=22/28` armed + Xia `UnknownTransaction` FOD delegation + `ID 217 = 15`.
+// CK8nB Ultra-Fast FOD/SOFOD + Full-Screen AOD DT2W & Drawing Gestures (O/V/M/W) HAL
+// Target: Tecno Camon 20s Pro 5G (MT6891 / NT37703 / Goodix optical UDFPS / FocalTech mtk-tpd).
+// Zero idle CPU & full deep sleep:
+//   - All threads block in kernel read()/binder wait when idle (0.0% CPU).
+//   - Instant-release /dev/cpu_dma_latency boost (releases on finger-up / unlock, max 220ms).
+//   - Active SOFOD HBM wake probe (22/36/56/86ms) so HBM lights up the instant DOZE exits
+//     without waiting for /dev/kmsg printk buffering.
+//   - 2ms + 16ms direct FULL_HBM_SET Netlink uevent for fastest Goodix capture start.
+//   - Full-Screen AOD DT2W + O/V/M/W software recognizer (active ONLY while IN_DOZE == true).
 mod bindings;
 mod fod_wake;
 mod gfpatch;
 mod logging;
 
-use rsbinder::{hub, BinderResult, Interface, ProcessState, StatusCode};
 use bindings::{BnDisplayPanelFeature, IDisplayPanelFeature};
+use rsbinder::{hub, BinderResult, Interface, ProcessState, StatusCode};
 use std::ffi::CString;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const HBM_NODE: &str = "/sys/kernel/tran_display/lcm_hbm_state";
+const AOD_GESTURE_PATH: &str = "/dev/ck8nb_aod_gesture";
 const EV_KEY: u16 = 0x01;
 const EV_ABS: u16 = 0x03;
 const KEY_FOD_TRAN: u16 = 195;   // 0x00c3 FocalTech FOD down/up
@@ -52,8 +54,6 @@ fn init_fast_fds() {
         }
     }
 }
-
-/// Holds `/dev/cpu_dma_latency` at 0us for 400ms so MT6891 cores stay awake during FOD scan + unlock.
 
 static BOOST_STOP: AtomicBool = AtomicBool::new(false);
 
@@ -117,6 +117,12 @@ fn now_ms() -> u64 {
     static BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     BASE.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
 }
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 fn arm() {
     ARMED_UNTIL.store(now_ms() + ARM_MS, Ordering::SeqCst);
 }
@@ -160,6 +166,12 @@ impl IDisplayPanelFeature for Dpf {
                 if v0 != 0 {
                     FOD_SHOWN.store(true, Ordering::SeqCst);
                     arm();
+                    if DOWN.load(Ordering::SeqCst)
+                        && !SCREEN_OFF.load(Ordering::SeqCst)
+                        && !IN_DOZE.load(Ordering::SeqCst)
+                    {
+                        trigger_hbm_now();
+                    }
                 } else {
                     FOD_SHOWN.store(false, Ordering::SeqCst);
                     disarm();
@@ -224,11 +236,11 @@ fn send_full_hbm_uevent() {
 
 fn announce_hbm_direct() {
     std::thread::spawn(|| {
-        std::thread::sleep(std::time::Duration::from_millis(8));
+        std::thread::sleep(std::time::Duration::from_millis(2));
         if DOWN.load(Ordering::SeqCst) && LIT.load(Ordering::SeqCst) {
             send_full_hbm_uevent();
         }
-        std::thread::sleep(std::time::Duration::from_millis(22));
+        std::thread::sleep(std::time::Duration::from_millis(16));
         if DOWN.load(Ordering::SeqCst) && LIT.load(Ordering::SeqCst) {
             send_full_hbm_uevent();
         }
@@ -254,15 +266,22 @@ fn trigger_hbm_now() {
     }
 }
 
+/// Wakes panel from DOZE/sleep and actively probes HBM at 22/36/56/86ms so HBM lights up
+/// the exact millisecond NT37703 exits DOZE without waiting for `/dev/kmsg` buffering.
 fn start_panel_wake() {
     if !WAKE_PENDING.swap(true, Ordering::SeqCst) {
         LAST_WAKE_MS.store(now_ms(), Ordering::SeqCst);
         std::thread::spawn(|| {
             fod_wake::inject_wakeup();
-            std::thread::sleep(std::time::Duration::from_millis(120));
-            if WAKE_PENDING.swap(false, Ordering::SeqCst) {
+            for delay in [22u64, 14, 20, 30] {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+                if !DOWN.load(Ordering::SeqCst) || LIT.load(Ordering::SeqCst) {
+                    WAKE_PENDING.store(false, Ordering::SeqCst);
+                    return;
+                }
                 trigger_hbm_now();
             }
+            WAKE_PENDING.store(false, Ordering::SeqCst);
         });
     }
 }
@@ -291,6 +310,122 @@ fn handle_fod_up() {
     }
 }
 
+/// Lightweight geometric recognizer for Full-Screen AOD drawing gestures (O, V, M, W).
+/// Only runs on finger-up when `IN_DOZE == true` and stroke span >= 170px.
+fn recognize_aod_gesture(pts: &[(i32, i32)]) -> Option<u32> {
+    if pts.len() < 8 {
+        return None;
+    }
+    let (mut min_x, mut max_x) = (pts[0].0, pts[0].0);
+    let (mut min_y, mut max_y) = (pts[0].1, pts[0].1);
+    for &(x, y) in pts {
+        if x < min_x { min_x = x; }
+        if x > max_x { max_x = x; }
+        if y < min_y { min_y = y; }
+        if y > max_y { max_y = y; }
+    }
+    let w = (max_x - min_x) as f32;
+    let h = (max_y - min_y) as f32;
+    let span = w.max(h);
+    if span < 170.0 {
+        return None;
+    }
+
+    // 1. Check Circle ('O' -> id 6)
+    let mut path_len: f32 = 0.0;
+    let mut angle_sum: f32 = 0.0;
+    let mut prev_ang: Option<f32> = None;
+    for i in 1..pts.len() {
+        let dx = (pts[i].0 - pts[i - 1].0) as f32;
+        let dy = (pts[i].1 - pts[i - 1].1) as f32;
+        let seg = (dx * dx + dy * dy).sqrt();
+        path_len += seg;
+        if seg >= 18.0 {
+            let ang = dy.atan2(dx);
+            if let Some(pa) = prev_ang {
+                let mut diff = ang - pa;
+                while diff > std::f32::consts::PI { diff -= 2.0 * std::f32::consts::PI; }
+                while diff < -std::f32::consts::PI { diff += 2.0 * std::f32::consts::PI; }
+                angle_sum += diff;
+            }
+            prev_ang = Some(ang);
+        }
+    }
+    let first = pts[0];
+    let last = pts[pts.len() - 1];
+    let close_dist = (((last.0 - first.0) as f32).powi(2) + ((last.1 - first.1) as f32).powi(2)).sqrt();
+    if w >= 140.0 && h >= 140.0 && close_dist < span * 0.62 && path_len > span * 2.1 && angle_sum.abs() >= 3.8 {
+        return Some(6); // O -> Circle (Camera)
+    }
+
+    // 2. Vertical direction segments with 65px hysteresis for V, W, M
+    let mut dirs: Vec<i8> = Vec::new();
+    let mut anchor_y = pts[0].1;
+    let mut cur_dir: i8 = 0;
+    for &(_, y) in &pts[1..] {
+        let dy = y - anchor_y;
+        if cur_dir == 0 {
+            if dy >= 65 {
+                cur_dir = 1;
+                dirs.push(1);
+                anchor_y = y;
+            } else if dy <= -65 {
+                cur_dir = -1;
+                dirs.push(-1);
+                anchor_y = y;
+            }
+        } else if cur_dir == 1 {
+            if y > anchor_y {
+                anchor_y = y;
+            } else if anchor_y - y >= 65 {
+                cur_dir = -1;
+                dirs.push(-1);
+                anchor_y = y;
+            }
+        } else {
+            if y < anchor_y {
+                anchor_y = y;
+            } else if y - anchor_y >= 65 {
+                cur_dir = 1;
+                dirs.push(1);
+                anchor_y = y;
+            }
+        }
+    }
+
+    if dirs.as_slice() == [1, -1] && h >= 160.0 {
+        return Some(2); // V -> UpVee (Flashlight)
+    }
+    if dirs.as_slice() == [1, -1, 1, -1] && w >= 170.0 && h >= 130.0 {
+        return Some(13); // W
+    }
+    if dirs.as_slice() == [-1, 1, -1, 1] && w >= 170.0 && h >= 130.0 {
+        return Some(12); // M
+    }
+    None
+}
+
+fn emit_aod_gesture(gid: u32, pts: &[(i32, i32)]) {
+    let n = pts.len();
+    let sample: Vec<String> = (0..6)
+        .map(|i| {
+            let (x, y) = pts[(i * (n - 1)) / 5];
+            format!("{x}:{y}")
+        })
+        .collect();
+    let mut area: i64 = 0;
+    for i in 0..n {
+        let (x1, y1) = pts[i];
+        let (x2, y2) = pts[(i + 1) % n];
+        area += x1 as i64 * y2 as i64 - x2 as i64 * y1 as i64;
+    }
+    let cw = if area >= 0 { 1 } else { 0 };
+    let payload = format!("{}|{gid},{},{cw}", unix_ms(), sample.join(","));
+    let _ = std::fs::write(AOD_GESTURE_PATH, payload);
+    logging::info(&format!("Full-Screen AOD gesture id={gid} -> KEY_F4"));
+    fod_wake::inject_f4();
+}
+
 fn find_touch_evdev() -> String {
     for i in 0..16 {
         let name_path = format!("/sys/class/input/event{i}/device/name");
@@ -305,12 +440,12 @@ fn find_touch_evdev() -> String {
 }
 
 /// Direct `mtk-tpd` evdev watcher:
-/// 1. Catches `EV_KEY 195` (`0x00c3`) FOD down/up ~15-20ms faster than `/dev/kmsg`.
-/// 2. Catches Double-Tap-to-Wake (`BTN_TOUCH` x2 within 400ms & 150px) during Full-Screen AOD
-///    (`IN_DOZE == true`), where FocalTech stays in active touch mode instead of gesture mode.
+/// 1. Catches `EV_KEY 195` (`0x00c3`) FOD down/up faster than `/dev/kmsg`.
+/// 2. Catches DT2W + O/V/M/W drawing gestures during Full-Screen AOD (`IN_DOZE == true`).
+/// 3. Skips all `EV_ABS` processing when awake (`!IN_DOZE`) for 0% UI/gaming overhead.
 fn evdev_fod_watch() {
     unsafe {
-        libc::setpriority(libc::PRIO_PROCESS, 0, -4);
+        libc::setpriority(libc::PRIO_PROCESS, 0, -10);
     }
     let ev_size = std::mem::size_of::<InputEvent>();
     let mut cur_x: i32 = 540;
@@ -318,6 +453,8 @@ fn evdev_fod_watch() {
     let mut last_tap_ms: u64 = 0;
     let mut last_tap_x: i32 = 0;
     let mut last_tap_y: i32 = 0;
+    let mut tracking = false;
+    let mut stroke: Vec<(i32, i32)> = Vec::with_capacity(128);
 
     loop {
         let path = find_touch_evdev();
@@ -329,7 +466,7 @@ fn evdev_fod_watch() {
                 continue;
             }
         };
-        logging::info(&format!("evdev FOD+AOD-DT2W watch running on {path}"));
+        logging::info(&format!("evdev FOD+AOD-Gestures watch running on {path}"));
         let mut buf = vec![0u8; ev_size * 16];
         loop {
             match f.read(&mut buf) {
@@ -349,33 +486,68 @@ fn evdev_fod_watch() {
                                         cur_x = ev.value;
                                     } else if ev.code == ABS_MT_POSITION_Y {
                                         cur_y = ev.value;
+                                        if tracking && stroke.len() < 256 {
+                                            let push = match stroke.last() {
+                                                None => true,
+                                                Some(&(lx, ly)) => {
+                                                    (cur_x - lx).abs() + (cur_y - ly).abs() >= 14
+                                                }
+                                            };
+                                            if push {
+                                                stroke.push((cur_x, cur_y));
+                                            }
+                                        }
                                     }
                                 }
                             }
                             EV_KEY => {
                                 if ev.code == KEY_FOD_TRAN {
                                     if ev.value == 1 {
+                                        tracking = false;
+                                        stroke.clear();
                                         handle_fod_down();
                                     } else if ev.value == 0 {
                                         handle_fod_up();
                                     }
-                                } else if ev.code == BTN_TOUCH && ev.value == 1 {
-                                    // Software DT2W on Full-Screen AOD (outside the FOD sensor circle)
-                                    let in_fod_zone = cur_y > 1950 && (cur_x - 540).abs() < 160;
-                                    if IN_DOZE.load(Ordering::Relaxed) && !DOWN.load(Ordering::Relaxed) && !in_fod_zone {
-                                        let t = now_ms();
-                                        let dt = t.saturating_sub(last_tap_ms);
-                                        let dx = (cur_x - last_tap_x).abs();
-                                        let dy = (cur_y - last_tap_y).abs();
-                                        if dt >= 40 && dt <= 420 && dx < 160 && dy < 160 {
-                                            last_tap_ms = 0;
-                                            logging::info("Full-Screen AOD DT2W -> waking panel");
-                                            fod_wake::inject_wakeup();
-                                        } else {
-                                            last_tap_ms = t;
-                                            last_tap_x = cur_x;
-                                            last_tap_y = cur_y;
+                                } else if ev.code == BTN_TOUCH {
+                                    if ev.value == 1 {
+                                        let in_fod_zone =
+                                            cur_y > 1950 && (cur_x - 540).abs() < 160;
+                                        if IN_DOZE.load(Ordering::Relaxed)
+                                            && !DOWN.load(Ordering::Relaxed)
+                                            && !in_fod_zone
+                                        {
+                                            tracking = true;
+                                            stroke.clear();
+                                            stroke.push((cur_x, cur_y));
+
+                                            let t = now_ms();
+                                            let dt = t.saturating_sub(last_tap_ms);
+                                            let dx = (cur_x - last_tap_x).abs();
+                                            let dy = (cur_y - last_tap_y).abs();
+                                            if dt >= 40 && dt <= 420 && dx < 160 && dy < 160 {
+                                                last_tap_ms = 0;
+                                                tracking = false;
+                                                stroke.clear();
+                                                logging::info("Full-Screen AOD DT2W -> waking panel");
+                                                fod_wake::inject_wakeup();
+                                            } else {
+                                                last_tap_ms = t;
+                                                last_tap_x = cur_x;
+                                                last_tap_y = cur_y;
+                                            }
                                         }
+                                    } else if ev.value == 0 && tracking {
+                                        tracking = false;
+                                        if IN_DOZE.load(Ordering::Relaxed)
+                                            && !DOWN.load(Ordering::Relaxed)
+                                        {
+                                            if let Some(gid) = recognize_aod_gesture(&stroke) {
+                                                last_tap_ms = 0;
+                                                emit_aod_gesture(gid, &stroke);
+                                            }
+                                        }
+                                        stroke.clear();
                                     }
                                 }
                             }
@@ -404,7 +576,7 @@ fn fod_watch() {
             }
         };
         unsafe { lseek_end(&f) };
-        logging::info("fod watch running (kmsg + evdev + Full-Screen AOD DT2W)");
+        logging::info("fod watch running (kmsg + evdev + Full-Screen AOD DT2W/Gestures)");
         let mut buf = vec![0u8; 8192];
         loop {
             match f.read(&mut buf) {
@@ -445,7 +617,6 @@ fn fod_watch() {
                             trigger_hbm_now();
                         }
                     } else if is_bl_on && WAKE_PENDING.swap(false, Ordering::SeqCst) {
-                        // Only treat backlight write as wake-complete when we were actively waking for FOD
                         IN_DOZE.store(false, Ordering::SeqCst);
                         SCREEN_OFF.store(false, Ordering::SeqCst);
                         arm();
@@ -462,7 +633,7 @@ fn fod_watch() {
                                 && !RETRY_PENDING.swap(true, Ordering::SeqCst)
                             {
                                 std::thread::spawn(|| {
-                                    std::thread::sleep(std::time::Duration::from_millis(8));
+                                    std::thread::sleep(std::time::Duration::from_millis(6));
                                     RETRY_PENDING.store(false, Ordering::SeqCst);
                                     trigger_hbm_now();
                                 });

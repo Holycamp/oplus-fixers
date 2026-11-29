@@ -36,7 +36,30 @@ jobs:
           cp ck8nb-vendor-services/perf-urcc-hal/target/aarch64-linux-android/release/vendor-oplus-urcc-service \
              dist/vendor/bin/hw/vendor.oplus.hardware.urcc-service
           chmod 0755 dist/vendor/bin/hw/*
-          ls -lh dist/vendor/bin/hw/
+
+          cat << 'EOF' > dist/vendor/etc/init/vendor.oplus.hardware.urcc-service.rc
+          service vendor.oplus.urcc-hal /vendor/bin/hw/vendor.oplus.hardware.urcc-service
+              class hal
+              user system
+              group system
+              seclabel u:r:hal_allocator_default:s0
+          EOF
+
+          cat << 'EOF' > dist/vendor/etc/vintf/manifest/vendor.oplus.hardware.urcc-service.xml
+          <manifest version="1.0" type="device">
+              <hal format="aidl">
+                  <name>vendor.oplus.hardware.urcc</name>
+                  <version>1</version>
+                  <interface>
+                      <name>IUrcc</name>
+                      <instance>default</instance>
+                  </interface>
+              </hal>
+          </manifest>
+          EOF
+
+          chmod 0644 dist/vendor/etc/init/* dist/vendor/etc/vintf/manifest/*
+          find dist -type f -exec ls -lh {} +
 
       - uses: actions/upload-artifact@v4
         with:
