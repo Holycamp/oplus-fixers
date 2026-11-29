@@ -262,11 +262,14 @@ fn send_full_hbm_uevent() {
 }
 
 fn announce_hbm_direct() {
-    send_full_hbm_uevent();
     std::thread::spawn(|| {
-        std::thread::sleep(std::time::Duration::from_millis(16));
-        if DOWN.load(Ordering::SeqCst) && LIT.load(Ordering::SeqCst) {
-            send_full_hbm_uevent();
+        for delay in [4u64, 18, 33] {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+            if DOWN.load(Ordering::SeqCst) && LIT.load(Ordering::SeqCst) {
+                send_full_hbm_uevent();
+            } else {
+                break;
+            }
         }
     });
 }
@@ -655,8 +658,18 @@ fn fod_watch() {
                         SCREEN_OFF.store(false, Ordering::SeqCst);
                         IN_DOZE.store(false, Ordering::SeqCst);
                         WAKE_PENDING.store(false, Ordering::SeqCst);
-                        // Panel is now 100% awake: force HBM ON + fresh FULL_HBM_SET immediately
+                        // Panel is now awake: force HBM ON + 4/22/55ms FULL_HBM_SET
                         force_hbm_after_wake();
+                        if is_lcm_wake && DOWN.load(Ordering::SeqCst) {
+                            // Cold wake (No AOD / Normal / Seamless): re-assert HBM once backlight settles
+                            std::thread::spawn(|| {
+                                std::thread::sleep(std::time::Duration::from_millis(45));
+                                if DOWN.load(Ordering::SeqCst) {
+                                    let _ = hbm(true);
+                                    send_full_hbm_uevent();
+                                }
+                            });
+                        }
                     }
 
                     if is_hbm && contains_bytes(msg, b"skip set hbm node") {
