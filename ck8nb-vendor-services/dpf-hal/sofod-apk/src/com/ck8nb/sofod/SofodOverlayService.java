@@ -40,6 +40,7 @@ public class SofodOverlayService extends AccessibilityService {
     private volatile boolean running = false;
     private boolean attached = false;
     private DatagramSocket socket;
+    private static volatile long recvAt = 0;
 
     private final Runnable autoHideTask = new Runnable() {
         @Override
@@ -59,6 +60,11 @@ public class SofodOverlayService extends AccessibilityService {
 
         @Override
         protected void onDraw(Canvas canvas) {
+            long r = recvAt;
+            if (r != 0) {
+                recvAt = 0;
+                Log.i(TAG, "curtain drawn " + (android.os.SystemClock.uptimeMillis() - r) + "ms after SHOW");
+            }
             canvas.drawColor(Color.BLACK);
             canvas.drawCircle(FOD_CX, FOD_CY, FOD_RADIUS, circlePaint);
         }
@@ -70,6 +76,7 @@ public class SofodOverlayService extends AccessibilityService {
         mainHandler = new Handler(Looper.getMainLooper());
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
         curtainView = new SofodCurtainView(this);
+        curtainView.setVisibility(View.GONE);
 
         lp = new WindowManager.LayoutParams(
                 WindowManager.LayoutParams.MATCH_PARENT,
@@ -83,7 +90,6 @@ public class SofodOverlayService extends AccessibilityService {
                 PixelFormat.OPAQUE
         );
         lp.gravity = Gravity.TOP | Gravity.START;
-        lp.alpha = 0f;
         lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
 
         try {
@@ -109,6 +115,7 @@ public class SofodOverlayService extends AccessibilityService {
                 socket.receive(pkt);
                 String msg = new String(pkt.getData(), 0, pkt.getLength()).trim();
                 if ("SHOW".equals(msg)) {
+                    recvAt = android.os.SystemClock.uptimeMillis();
                     mainHandler.post(this::showCurtain);
                 } else if ("HIDE".equals(msg)) {
                     mainHandler.post(this::hideCurtain);
@@ -124,24 +131,15 @@ public class SofodOverlayService extends AccessibilityService {
     private void showCurtain() {
         if (!attached || curtainView == null) return;
         mainHandler.removeCallbacks(autoHideTask);
-        setCurtainAlpha(1f);
+        curtainView.setVisibility(View.VISIBLE);
+        curtainView.invalidate();
         mainHandler.postDelayed(autoHideTask, AUTO_HIDE_MS);
     }
 
     private void hideCurtain() {
         if (!attached || curtainView == null) return;
         mainHandler.removeCallbacks(autoHideTask);
-        setCurtainAlpha(0f);
-    }
-
-    private void setCurtainAlpha(float a) {
-        if (lp.alpha == a) return;
-        lp.alpha = a;
-        try {
-            wm.updateViewLayout(curtainView, lp);
-        } catch (Throwable t) {
-            Log.e(TAG, "updateViewLayout failed", t);
-        }
+        curtainView.setVisibility(View.GONE);
     }
 
     @Override

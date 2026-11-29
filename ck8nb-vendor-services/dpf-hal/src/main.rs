@@ -112,6 +112,7 @@ static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
 static RETRY_PENDING: AtomicBool = AtomicBool::new(false);
 static LAST_WAKE_MS: AtomicU64 = AtomicU64::new(0);
 
+static PANEL_TRACED: AtomicBool = AtomicBool::new(false);
 static DOWN_AT_MS: AtomicU64 = AtomicU64::new(0);
 
 /// One short line per FOD step, timed from finger-down, so a single logcat paste shows
@@ -120,6 +121,17 @@ fn trace(step: &str) {
     let t0 = DOWN_AT_MS.load(Ordering::Relaxed);
     let dt = if t0 == 0 { 0 } else { now_ms().saturating_sub(t0) };
     logging::info(&format!("FodTrace +{dt}ms {step}"));
+}
+
+/// `setprop persist.ck8nb.fod.fast 0` turns the early-HBM polling off (default on).
+/// `setprop persist.ck8nb.fod.nowake 1` makes a press during AOD/doze skip the Android wake
+/// (the ~70 ms uinput->PowerManager->panel path) and light the spot straight away (default off).
+fn prop_flag(name: &[u8], default: bool) -> bool {
+    match logging::get_prop(name).as_deref() {
+        Some("1") | Some("true") | Some("on") => true,
+        Some("0") | Some("false") | Some("off") => false,
+        _ => default,
+    }
 }
 
 fn now_ms() -> u64 {
@@ -264,12 +276,73 @@ fn trigger_hbm_now() {
     }
 }
 
+/// Try HBM right now and keep re-trying every 4 ms until the driver accepts it (it refuses
+/// while the panel is still waking, and the kmsg watcher clears LIT when it does). This lets HBM
+/// land on the first moment the panel allows it instead of waiting for a kernel log line.
+fn hbm_poll_until_lit(max_ms: u64) {
+    std::thread::spawn(move || {
+        unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -10) };
+        let t0 = now_ms();
+        trigger_hbm_now();
+        while DOWN.load(Ordering::Relaxed) && now_ms().saturating_sub(t0) < max_ms {
+            std::thread::sleep(std::time::Duration::from_millis(4));
+            if !DOWN.load(Ordering::Relaxed) {
+                break;
+            }
+            if !LIT.load(Ordering::Relaxed) {
+                trigger_hbm_now(); // previous write was reported as skipped, try again
+            } else if now_ms().saturating_sub(t0) > 24 {
+                break; // still lit 24 ms after the write and no "skip" message: accepted
+            }
+        }
+    });
+}
+
+/// Doze/AOD press without waking Android: spot overlay + HBM immediately. If the panel never
+/// accepts HBM within 120 ms, fall back to the normal wake path.
+fn start_doze_direct() {
+    if WAKE_PENDING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    LAST_WAKE_MS.store(now_ms(), Ordering::SeqCst);
+    notify_sofod_overlay(true);
+    trace("doze direct (no wake)");
+    std::thread::spawn(|| {
+        unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -10) };
+        let t0 = now_ms();
+        trigger_hbm_now();
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(4));
+            if !DOWN.load(Ordering::Relaxed) {
+                return;
+            }
+            let dt = now_ms().saturating_sub(t0);
+            if LIT.load(Ordering::Relaxed) && dt > 24 {
+                trace("doze direct: hbm accepted");
+                return;
+            }
+            if !LIT.load(Ordering::Relaxed) {
+                trigger_hbm_now();
+            }
+            if dt >= 120 {
+                trace("doze direct: hbm refused, falling back to wake");
+                WAKE_PENDING.store(false, Ordering::SeqCst);
+                start_panel_wake();
+                return;
+            }
+        }
+    });
+}
+
 fn start_panel_wake() {
     if !WAKE_PENDING.swap(true, Ordering::SeqCst) {
         LAST_WAKE_MS.store(now_ms(), Ordering::SeqCst);
         notify_sofod_overlay(true);
         let ok = fod_wake::inject_wakeup();
         trace(if ok { "wake injected" } else { "wake inject FAILED" });
+        if prop_flag(b"persist.ck8nb.fod.fast\0", true) {
+            hbm_poll_until_lit(400);
+        }
         std::thread::spawn(|| {
             std::thread::sleep(std::time::Duration::from_millis(120));
             if WAKE_PENDING.swap(false, Ordering::SeqCst) {
@@ -281,6 +354,7 @@ fn start_panel_wake() {
 
 fn handle_fod_down() {
     DOWN_AT_MS.store(now_ms(), Ordering::Relaxed);
+    PANEL_TRACED.store(false, Ordering::Relaxed);
     trace(&format!(
         "finger down off={} doze={} armed={}",
         SCREEN_OFF.load(Ordering::Relaxed),
@@ -291,7 +365,11 @@ fn handle_fod_down() {
     if SCREEN_OFF.load(Ordering::SeqCst) || IN_DOZE.load(Ordering::SeqCst) {
         DOWN.store(true, Ordering::SeqCst);
         arm();
-        start_panel_wake();
+        if IN_DOZE.load(Ordering::SeqCst) && prop_flag(b"persist.ck8nb.fod.nowake\0", false) {
+            start_doze_direct();
+        } else {
+            start_panel_wake();
+        }
     } else if WAKE_PENDING.load(Ordering::SeqCst) {
         DOWN.store(true, Ordering::SeqCst);
     } else if armed() {
@@ -483,13 +561,16 @@ fn fod_watch() {
                         continue;
                     }
 
+                    if DOWN.load(Ordering::Relaxed) && (is_doze_on || is_mode) {
+                        trace(&String::from_utf8_lossy(&msg[..msg.len().min(90)]).trim().replace('\n', " "));
+                    }
                     if is_doze_on {
                         IN_DOZE.store(true, Ordering::SeqCst);
                         SCREEN_OFF.store(true, Ordering::SeqCst);
                     }
 
                     if is_panel_ready {
-                        if DOWN.load(Ordering::Relaxed) {
+                        if DOWN.load(Ordering::Relaxed) && !PANEL_TRACED.swap(true, Ordering::Relaxed) {
                             trace("panel ready");
                         }
                         IN_DOZE.store(false, Ordering::SeqCst);
@@ -509,9 +590,7 @@ fn fod_watch() {
                             let since_wake = now_ms().saturating_sub(LAST_WAKE_MS.load(Ordering::SeqCst));
                             if since_wake > 200 && !WAKE_PENDING.load(Ordering::SeqCst) {
                                 start_panel_wake();
-                            } else if !WAKE_PENDING.load(Ordering::SeqCst)
-                                && !RETRY_PENDING.swap(true, Ordering::SeqCst)
-                            {
+                            } else if !RETRY_PENDING.swap(true, Ordering::SeqCst) {
                                 std::thread::spawn(|| {
                                     std::thread::sleep(std::time::Duration::from_millis(8));
                                     RETRY_PENDING.store(false, Ordering::SeqCst);
