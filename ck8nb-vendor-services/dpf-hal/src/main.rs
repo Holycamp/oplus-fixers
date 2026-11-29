@@ -123,17 +123,6 @@ fn trace(step: &str) {
     logging::info(&format!("FodTrace +{dt}ms {step}"));
 }
 
-/// `setprop persist.ck8nb.fod.fast 0` turns the early-HBM polling off (default on).
-/// `setprop persist.ck8nb.fod.nowake 1` makes a press during AOD/doze skip the Android wake
-/// (the ~70 ms uinput->PowerManager->panel path) and light the spot straight away (default off).
-fn prop_flag(name: &[u8], default: bool) -> bool {
-    match logging::get_prop(name).as_deref() {
-        Some("1") | Some("true") | Some("on") => true,
-        Some("0") | Some("false") | Some("off") => false,
-        _ => default,
-    }
-}
-
 fn now_ms() -> u64 {
     static BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     BASE.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
@@ -276,73 +265,12 @@ fn trigger_hbm_now() {
     }
 }
 
-/// Try HBM right now and keep re-trying every 4 ms until the driver accepts it (it refuses
-/// while the panel is still waking, and the kmsg watcher clears LIT when it does). This lets HBM
-/// land on the first moment the panel allows it instead of waiting for a kernel log line.
-fn hbm_poll_until_lit(max_ms: u64) {
-    std::thread::spawn(move || {
-        unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -10) };
-        let t0 = now_ms();
-        trigger_hbm_now();
-        while DOWN.load(Ordering::Relaxed) && now_ms().saturating_sub(t0) < max_ms {
-            std::thread::sleep(std::time::Duration::from_millis(4));
-            if !DOWN.load(Ordering::Relaxed) {
-                break;
-            }
-            if !LIT.load(Ordering::Relaxed) {
-                trigger_hbm_now(); // previous write was reported as skipped, try again
-            } else if now_ms().saturating_sub(t0) > 24 {
-                break; // still lit 24 ms after the write and no "skip" message: accepted
-            }
-        }
-    });
-}
-
-/// Doze/AOD press without waking Android: spot overlay + HBM immediately. If the panel never
-/// accepts HBM within 120 ms, fall back to the normal wake path.
-fn start_doze_direct() {
-    if WAKE_PENDING.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    LAST_WAKE_MS.store(now_ms(), Ordering::SeqCst);
-    notify_sofod_overlay(true);
-    trace("doze direct (no wake)");
-    std::thread::spawn(|| {
-        unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -10) };
-        let t0 = now_ms();
-        trigger_hbm_now();
-        loop {
-            std::thread::sleep(std::time::Duration::from_millis(4));
-            if !DOWN.load(Ordering::Relaxed) {
-                return;
-            }
-            let dt = now_ms().saturating_sub(t0);
-            if LIT.load(Ordering::Relaxed) && dt > 24 {
-                trace("doze direct: hbm accepted");
-                return;
-            }
-            if !LIT.load(Ordering::Relaxed) {
-                trigger_hbm_now();
-            }
-            if dt >= 120 {
-                trace("doze direct: hbm refused, falling back to wake");
-                WAKE_PENDING.store(false, Ordering::SeqCst);
-                start_panel_wake();
-                return;
-            }
-        }
-    });
-}
-
 fn start_panel_wake() {
     if !WAKE_PENDING.swap(true, Ordering::SeqCst) {
         LAST_WAKE_MS.store(now_ms(), Ordering::SeqCst);
         notify_sofod_overlay(true);
         let ok = fod_wake::inject_wakeup();
         trace(if ok { "wake injected" } else { "wake inject FAILED" });
-        if prop_flag(b"persist.ck8nb.fod.fast\0", true) {
-            hbm_poll_until_lit(400);
-        }
         std::thread::spawn(|| {
             std::thread::sleep(std::time::Duration::from_millis(120));
             if WAKE_PENDING.swap(false, Ordering::SeqCst) {
@@ -365,11 +293,7 @@ fn handle_fod_down() {
     if SCREEN_OFF.load(Ordering::SeqCst) || IN_DOZE.load(Ordering::SeqCst) {
         DOWN.store(true, Ordering::SeqCst);
         arm();
-        if IN_DOZE.load(Ordering::SeqCst) && prop_flag(b"persist.ck8nb.fod.nowake\0", false) {
-            start_doze_direct();
-        } else {
-            start_panel_wake();
-        }
+        start_panel_wake();
     } else if WAKE_PENDING.load(Ordering::SeqCst) {
         DOWN.store(true, Ordering::SeqCst);
     } else if armed() {
@@ -590,7 +514,9 @@ fn fod_watch() {
                             let since_wake = now_ms().saturating_sub(LAST_WAKE_MS.load(Ordering::SeqCst));
                             if since_wake > 200 && !WAKE_PENDING.load(Ordering::SeqCst) {
                                 start_panel_wake();
-                            } else if !RETRY_PENDING.swap(true, Ordering::SeqCst) {
+                            } else if !WAKE_PENDING.load(Ordering::SeqCst)
+                                && !RETRY_PENDING.swap(true, Ordering::SeqCst)
+                            {
                                 std::thread::spawn(|| {
                                     std::thread::sleep(std::time::Duration::from_millis(8));
                                     RETRY_PENDING.store(false, Ordering::SeqCst);
@@ -654,16 +580,34 @@ unsafe fn lseek_end(f: &std::fs::File) {
 fn main() {
     logging::init();
     logging::init_rsbinder_logger();
+    logging::info(concat!("dpf-hal build ", env!("CARGO_PKG_VERSION")));
     init_fast_fds();
     arm();
-    if let Err(e) = ProcessState::init_default() {
-        logging::error(&format!("binder init failed: {e:?}"));
-        std::process::exit(1);
-    }
     std::thread::spawn(fod_wake::init);
     std::thread::spawn(gfpatch::run);
     std::thread::spawn(evdev_fod_watch);
     std::thread::spawn(fod_watch);
+
+    // Xia's brightness adaptor (vendor.xia.display.adaptor) already owns this exact AIDL name and
+    // answers brightness / max-brightness / AOD-capability requests. Registering a second service
+    // under the same name replaces it, and our table returns 0 for those ids: brightness stops
+    // working and AOD turns unstable. So by default we are a pure FOD daemon and do not register.
+    // `setprop persist.ck8nb.dpf.service 1` brings the old service back (only for ROMs without it).
+    let register = matches!(
+        logging::get_prop(b"persist.ck8nb.dpf.service\0").as_deref(),
+        Some("1") | Some("true")
+    );
+    if !register {
+        logging::info("not registering IDisplayPanelFeature (adaptor owns it); FOD daemon only");
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(3600));
+        }
+    }
+
+    if let Err(e) = ProcessState::init_default() {
+        logging::error(&format!("binder init failed: {e:?}"));
+        std::process::exit(1);
+    }
     ProcessState::start_thread_pool();
     let binder = BnDisplayPanelFeature::new_binder(Dpf);
     match hub::add_service(SERVICE_NAME, binder.as_binder()) {
