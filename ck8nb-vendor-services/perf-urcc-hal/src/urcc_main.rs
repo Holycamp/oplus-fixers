@@ -3,12 +3,11 @@
 //! so ColorOS URCC / Athena / Performance Manager never stalls or drains CPU retrying dead calls.
 
 use rsbinder::{
-    hub, Binder, Interface, Parcel, ProcessState, Result as BinderResult, SIBinder, Stability,
-    StatusCode, TransactionCode, FIRST_CALL_TRANSACTION,
+    hub, Binder, Interface, Parcel, ProcessState, Result as BinderResult, Stability, StatusCode,
+    TransactionCode, FIRST_CALL_TRANSACTION,
 };
 use std::ffi::CString;
 use std::io::Write;
-use std::sync::Arc;
 
 const DESCRIPTOR: &str = "vendor.oplus.hardware.urcc.IUrcc";
 const SERVICE_NAME: &str = "vendor.oplus.hardware.urcc.IUrcc/default";
@@ -81,17 +80,8 @@ fn main() {
         std::process::exit(1);
     }
     ProcessState::start_thread_pool();
-    let binder = match SIBinder::new(Arc::new(Binder::new_with_stability(
-        UrccService,
-        Stability::Vintf,
-    ))) {
-        Ok(b) => b,
-        Err(e) => {
-            log_info(&format!("binder create failed: {e:?}"));
-            std::process::exit(1);
-        }
-    };
-    match hub::add_service(SERVICE_NAME, binder) {
+    let binder = Binder::new_with_stability(UrccService, Stability::Vintf);
+    match hub::add_service(SERVICE_NAME, binder.as_binder()) {
         Ok(()) => log_info(&format!("registered {SERVICE_NAME}")),
         Err(e) => {
             log_info(&format!("register failed: {e:?}"));
