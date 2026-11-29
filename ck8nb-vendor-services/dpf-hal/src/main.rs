@@ -146,7 +146,7 @@ fn hbm(on: bool) -> bool {
 static SCREEN_OFF: AtomicBool = AtomicBool::new(false);
 static IN_DOZE: AtomicBool = AtomicBool::new(false);
 static DOZE_DISABLING: AtomicBool = AtomicBool::new(false);
-static COLD_WAKE: AtomicBool = AtomicBool::new(false);
+static LAST_LCM_PREPARE_MS: AtomicU64 = AtomicU64::new(0);
 static DOWN: AtomicBool = AtomicBool::new(false);
 static LIT: AtomicBool = AtomicBool::new(false);
 static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
@@ -345,7 +345,6 @@ fn handle_fod_down() {
 fn handle_fod_up() {
     DOWN.store(false, Ordering::SeqCst);
     WAKE_PENDING.store(false, Ordering::SeqCst);
-    COLD_WAKE.store(false, Ordering::SeqCst);
     stop_cpu_boost();
     if LIT.swap(false, Ordering::SeqCst) {
         let _ = hbm(false);
@@ -637,7 +636,8 @@ fn fod_watch() {
                     let is_doze_dis_begin = contains_bytes(msg, b"panel_doze_disable begin");
                     let is_doze_off = contains_bytes(msg, b"panel_doze_disable end");
                     let is_lcm_wake = contains_bytes(msg, b"lcm_prepare end");
-                    let is_bl_on = COLD_WAKE.load(Ordering::Relaxed)
+                    let since_prep = now_ms().saturating_sub(LAST_LCM_PREPARE_MS.load(Ordering::Relaxed));
+                    let is_bl_on = since_prep <= 800
                         && DOWN.load(Ordering::Relaxed)
                         && contains_bytes(msg, b"lcm_setbacklight_cmdq level =")
                         && !contains_bytes(msg, b"level = 0");
@@ -668,13 +668,13 @@ fn fod_watch() {
                         SCREEN_OFF.store(false, Ordering::SeqCst);
                         IN_DOZE.store(false, Ordering::SeqCst);
                         WAKE_PENDING.store(false, Ordering::SeqCst);
-                        if is_lcm_wake && DOWN.load(Ordering::SeqCst) {
-                            // No-AOD cold wake: arm post-backlight HBM re-assert so first backlight write can't clear HBM
-                            COLD_WAKE.store(true, Ordering::SeqCst);
+                        if is_lcm_wake {
+                            LAST_LCM_PREPARE_MS.store(now_ms(), Ordering::SeqCst);
                         }
                         force_hbm_after_wake();
-                    } else if is_bl_on && COLD_WAKE.swap(false, Ordering::SeqCst) {
-                        // First non-zero backlight after No-AOD cold wake: re-assert HBM + fresh FULL_HBM_SET burst
+                    } else if is_bl_on {
+                        // First non-zero backlight after No-AOD cold wake: re-light HBM (kernel/mode-switch cleared it earlier)
+                        LAST_LCM_PREPARE_MS.store(0, Ordering::SeqCst);
                         force_hbm_after_wake();
                     }
 
@@ -694,6 +694,10 @@ fn fod_watch() {
                                     trigger_hbm_now();
                                 });
                             }
+                        }
+                    } else if is_hbm && contains_bytes(msg, b"tran_lcm_hbm_store value= 0") {
+                        if DOWN.load(Ordering::SeqCst) {
+                            LIT.store(false, Ordering::SeqCst);
                         }
                     } else if is_hbm && contains_bytes(msg, b"tran_lcm_hbm_store value= 1") {
                         if !DOWN.load(Ordering::SeqCst) {
