@@ -1,35 +1,40 @@
-name: build-perf-hal
+name: 5. Build Perf HAL (CPU Vitalization)
 
 on:
   push:
-    paths: ["ck8nb-vendor-services/perf-hal/**", ".github/workflows/build-perf-hal.yml"]
+    paths:
+      - "ck8nb-vendor-services/perf-hal/**"
+      - ".github/workflows/build-perf-hal.yml"
   workflow_dispatch:
 
 jobs:
-  build:
+  build-perf:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
 
-      - name: Build aarch64 service
-        working-directory: ck8nb-vendor-services/perf-hal
+      - name: Setup Android NDK
         run: |
-          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
-          echo "Using NDK: $ANDROID_NDK_HOME"
-          bash ./build.sh
+          NDK_ROOT="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          TOOLCHAIN="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "CC_aarch64_linux_android=$TOOLCHAIN/aarch64-linux-android34-clang" >> $GITHUB_ENV
+          echo "AR_aarch64_linux_android=$TOOLCHAIN/llvm-ar" >> $GITHUB_ENV
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$TOOLCHAIN/aarch64-linux-android34-clang" >> $GITHUB_ENV
 
-      - name: Assemble ready-to-copy vendor tree
+      - name: Build vendor.oplus.hardware.performance-service
         run: |
-          mkdir -p dist
-          cp -r ck8nb-vendor-services/perf-hal/vendor dist/vendor
-          mkdir -p dist/vendor/bin/hw
-          cp ck8nb-vendor-services/perf-hal/out/vendor.oplus.hardware.performance-service dist/vendor/bin/hw/
-          chmod 0755 dist/vendor/bin/hw/vendor.oplus.hardware.performance-service
-          find dist -type f
+          cargo build --release --manifest-path ck8nb-vendor-services/perf-hal/Cargo.toml --target aarch64-linux-android
+
+      - name: Stage /vendor/ package
+        run: |
+          mkdir -p dist/vendor/bin/hw dist/vendor/etc/init dist/vendor/etc/vintf/manifest
+          cp ck8nb-vendor-services/perf-hal/target/aarch64-linux-android/release/ck8nb-perf-hal              dist/vendor/bin/hw/vendor.oplus.hardware.performance-service
+          cp -r ck8nb-vendor-services/perf-hal/vendor/. dist/vendor/
+          chmod 0755 dist/vendor/bin/hw/*
+          find dist -type f -exec ls -lh {} +
 
       - uses: actions/upload-artifact@v4
         with:
