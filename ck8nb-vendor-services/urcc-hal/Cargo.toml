@@ -1,0 +1,8 @@
+[package]
+name = "ck8nb-urcc-hal"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rsbinder = "0.4"
+libc = "0.2"

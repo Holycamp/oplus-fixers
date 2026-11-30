@@ -31,6 +31,7 @@ const EV_KEY: u16 = 0x01;
 const EV_ABS: u16 = 0x03;
 const KEY_FOD_TRAN: u16 = 195;   // 0x00c3 FocalTech FOD down/up
 const BTN_TOUCH: u16 = 0x14a;    // 330 standard touch down/up
+const ABS_MT_SLOT: u16 = 0x2f;
 const ABS_MT_POSITION_X: u16 = 0x35;
 const ABS_MT_POSITION_Y: u16 = 0x36;
 
@@ -498,14 +499,58 @@ fn recognize_aod_gesture(pts: &[(i32, i32)]) -> Option<u32> {
         }
     }
 
-    if dirs.as_slice() == [1, -1] && h >= 160.0 {
+    if dirs.as_slice() == [1, -1] && h >= 150.0 {
         return Some(2); // V -> UpVee (Flashlight)
+    }
+    if dirs.as_slice() == [-1, 1] && h >= 150.0 {
+        return Some(3); // ^ -> DownVee (upside-down V)
     }
     if dirs.as_slice() == [1, -1, 1, -1] && w >= 170.0 && h >= 130.0 {
         return Some(13); // W
     }
     if dirs.as_slice() == [-1, 1, -1, 1] && w >= 170.0 && h >= 130.0 {
         return Some(12); // M
+    }
+
+    // Horizontal turn check for < (LeftVee = 4) and > (RightVee = 5)
+    let mut x_dirs: Vec<i8> = Vec::new();
+    let mut anchor_x = pts[0].0;
+    let mut cur_xdir: i8 = 0;
+    for &(x, _) in &pts[1..] {
+        let dx = x - anchor_x;
+        if cur_xdir == 0 {
+            if dx >= 55 {
+                cur_xdir = 1;
+                x_dirs.push(1);
+                anchor_x = x;
+            } else if dx <= -55 {
+                cur_xdir = -1;
+                x_dirs.push(-1);
+                anchor_x = x;
+            }
+        } else if cur_xdir == 1 {
+            if x > anchor_x {
+                anchor_x = x;
+            } else if anchor_x - x >= 55 {
+                cur_xdir = -1;
+                x_dirs.push(-1);
+                anchor_x = x;
+            }
+        } else {
+            if x < anchor_x {
+                anchor_x = x;
+            } else if x - anchor_x >= 55 {
+                cur_xdir = 1;
+                x_dirs.push(1);
+                anchor_x = x;
+            }
+        }
+    }
+    if x_dirs.as_slice() == [-1, 1] && w >= 110.0 && h >= 130.0 {
+        return Some(4); // < -> LeftVee
+    }
+    if x_dirs.as_slice() == [1, -1] && w >= 110.0 && h >= 130.0 {
+        return Some(5); // > -> RightVee
     }
     None
 }
@@ -559,6 +604,8 @@ fn evdev_fod_watch() {
     let mut last_tap_x: i32 = 0;
     let mut last_tap_y: i32 = 0;
     let mut tracking = false;
+    let mut two_finger = false;
+    let mut cur_slot: i32 = 0;
     let mut stroke: Vec<(i32, i32)> = Vec::with_capacity(128);
 
     loop {
@@ -587,9 +634,14 @@ fn evdev_fod_watch() {
                         match ev.ev_type {
                             EV_ABS => {
                                 if IN_DOZE.load(Ordering::Relaxed) {
-                                    if ev.code == ABS_MT_POSITION_X {
+                                    if ev.code == ABS_MT_SLOT {
+                                        cur_slot = ev.value;
+                                        if cur_slot >= 1 && tracking {
+                                            two_finger = true;
+                                        }
+                                    } else if ev.code == ABS_MT_POSITION_X && cur_slot == 0 {
                                         cur_x = ev.value;
-                                    } else if ev.code == ABS_MT_POSITION_Y {
+                                    } else if ev.code == ABS_MT_POSITION_Y && cur_slot == 0 {
                                         cur_y = ev.value;
                                         if tracking && stroke.len() < 256 {
                                             let push = match stroke.last() {
@@ -626,6 +678,8 @@ fn evdev_fod_watch() {
                                             && !in_fod_zone
                                         {
                                             tracking = true;
+                                            two_finger = false;
+                                            cur_slot = 0;
                                             stroke.clear();
                                             stroke.push((cur_x, cur_y));
 
@@ -650,11 +704,18 @@ fn evdev_fod_watch() {
                                         if IN_DOZE.load(Ordering::Relaxed)
                                             && !DOWN.load(Ordering::Relaxed)
                                         {
-                                            if let Some(gid) = recognize_aod_gesture(&stroke) {
+                                            if two_finger && stroke.len() >= 4 {
+                                                let dy = stroke.last().unwrap().1 - stroke[0].1;
+                                                if dy >= 180 {
+                                                    last_tap_ms = 0;
+                                                    emit_aod_gesture(7, &stroke); // || -> DoubleSwipe
+                                                }
+                                            } else if let Some(gid) = recognize_aod_gesture(&stroke) {
                                                 last_tap_ms = 0;
                                                 emit_aod_gesture(gid, &stroke);
                                             }
                                         }
+                                        two_finger = false;
                                         stroke.clear();
                                     }
                                 }
