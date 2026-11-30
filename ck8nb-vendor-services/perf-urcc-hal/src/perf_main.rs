@@ -1,10 +1,10 @@
 //! Clean, zero-CPU-idle Rust AIDL HAL for `vendor.oplus.hardware.performance.IPerformance/default` (V3).
-//! Handles INTERFACE_TRANSACTION / PING_TRANSACTION / getInterfaceVersion / getInterfaceHash cleanly
-//! so servicemanager reports `[vendor.oplus.hardware.performance.IPerformance]` and Performance Booster works.
+//! Responds with valid AIDL `STATUS_OK` + typed zero/empty replies and proper `getInterfaceVersion`/`Hash`
+//! so ColorOS Phone Manager / Performance Optimizer never hangs or throws BadParcelableException.
 
 use rsbinder::{
     hub, Binder, Interface, Parcel, ProcessState, Result as BinderResult, Stability, StatusCode,
-    TransactionCode, FIRST_CALL_TRANSACTION, INTERFACE_TRANSACTION, PING_TRANSACTION,
+    TransactionCode, FIRST_CALL_TRANSACTION,
 };
 use std::ffi::CString;
 use std::io::Write;
@@ -49,22 +49,18 @@ impl rsbinder::Remotable for PerfService {
         reply: &mut Parcel,
     ) -> BinderResult<()> {
         match code {
-            INTERFACE_TRANSACTION => {
-                reply.write(DESCRIPTOR)?;
-                Ok(())
-            }
-            PING_TRANSACTION => Ok(()),
             TX_GET_INTERFACE_VERSION => {
-                reply.write(&0i32)?;
+                reply.write(&0i32)?; // STATUS_OK
                 reply.write(&INTERFACE_VERSION)?;
                 Ok(())
             }
             TX_GET_INTERFACE_HASH => {
-                reply.write(&0i32)?;
+                reply.write(&0i32)?; // STATUS_OK
                 reply.write(&INTERFACE_HASH)?;
                 Ok(())
             }
             c if c >= FIRST_CALL_TRANSACTION => {
+                // Always return AIDL EX_NONE (0) + 0i32 (success/0) so Java proxies never hang or crash
                 reply.write(&0i32)?;
                 reply.write(&0i32)?;
                 Ok(())
