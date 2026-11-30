@@ -402,15 +402,17 @@ fn reinject_fod_down_into_tpd() {
             );
             let _ = libc::write(fd, up_bytes.as_ptr() as *const libc::c_void, up_bytes.len());
             std::thread::sleep(std::time::Duration::from_millis(8));
-            let dn_evs = [
-                InputEvent { tv_sec: 0, tv_usec: 0, ev_type: EV_KEY, code: KEY_FOD_TRAN, value: 1 },
-                InputEvent { tv_sec: 0, tv_usec: 0, ev_type: EV_SYN, code: 0, value: 0 },
-            ];
-            let dn_bytes = std::slice::from_raw_parts(
-                dn_evs.as_ptr() as *const u8,
-                std::mem::size_of_val(&dn_evs),
-            );
-            let _ = libc::write(fd, dn_bytes.as_ptr() as *const libc::c_void, dn_bytes.len());
+            if DOWN.load(Ordering::SeqCst) {
+                let dn_evs = [
+                    InputEvent { tv_sec: 0, tv_usec: 0, ev_type: EV_KEY, code: KEY_FOD_TRAN, value: 1 },
+                    InputEvent { tv_sec: 0, tv_usec: 0, ev_type: EV_SYN, code: 0, value: 0 },
+                ];
+                let dn_bytes = std::slice::from_raw_parts(
+                    dn_evs.as_ptr() as *const u8,
+                    std::mem::size_of_val(&dn_evs),
+                );
+                let _ = libc::write(fd, dn_bytes.as_ptr() as *const libc::c_void, dn_bytes.len());
+            }
             libc::close(fd);
         }
     }
@@ -699,8 +701,16 @@ fn evdev_fod_watch() {
                                                 last_tap_y = cur_y;
                                             }
                                         }
-                                    } else if ev.value == 0 && tracking {
-                                        tracking = false;
+                                    } else if ev.value == 0 {
+                                        if (DOWN.load(Ordering::SeqCst) || LIT.load(Ordering::SeqCst))
+                                            && !SCREEN_OFF.load(Ordering::SeqCst)
+                                            && !IN_DOZE.load(Ordering::SeqCst)
+                                            && !WAKE_PENDING.load(Ordering::SeqCst)
+                                        {
+                                            handle_fod_up();
+                                        }
+                                        if tracking {
+                                            tracking = false;
                                         if IN_DOZE.load(Ordering::Relaxed)
                                             && !DOWN.load(Ordering::Relaxed)
                                         {
@@ -715,8 +725,9 @@ fn evdev_fod_watch() {
                                                 emit_aod_gesture(gid, &stroke);
                                             }
                                         }
-                                        two_finger = false;
-                                        stroke.clear();
+                                            two_finger = false;
+                                            stroke.clear();
+                                        }
                                     }
                                 }
                             }
