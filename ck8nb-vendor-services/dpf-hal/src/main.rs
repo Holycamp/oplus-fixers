@@ -157,6 +157,7 @@ static LAST_WAKE_MS: AtomicU64 = AtomicU64::new(0);
 static FOD_ARMED: AtomicBool = AtomicBool::new(true);
 static LOGCAT_MONITOR_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TOO_FAST_RETRIES: AtomicU8 = AtomicU8::new(0);
+static SYNTH_REINJECT: AtomicBool = AtomicBool::new(false);
 
 fn now_ms() -> u64 {
     static BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -410,28 +411,40 @@ fn handle_fod_up() {
     }
 }
 
-/// Re-injects `EV_KEY 195 (KEY_FOD_TRAN) = 1` directly into `mtk-tpd` (`/dev/input/event3`)
-/// when FocalTech's suspend->active mode switch triggers a spurious 2ms `FINGER_UP` (`GF_ERROR_TOO_FAST`)
-/// while the user's finger is still held down on the sensor.
+/// Re-injects a `0 -> 1` pulse of `EV_KEY 195 (KEY_FOD_TRAN)` into `mtk-tpd` (`/dev/input/event3`).
+/// Linux `input_handle_event()` silently drops a duplicate `value=1` when `keybit[195]` is already `1`,
+/// so we MUST send `0 + SYN`, wait 8ms, then `1 + SYN` while `SYNTH_REINJECT` keeps HBM steadily ON.
 fn reinject_fod_down_into_tpd() {
     let path = find_touch_evdev();
     let Ok(cpath) = CString::new(path.as_str()) else { return };
+    SYNTH_REINJECT.store(true, Ordering::SeqCst);
     unsafe {
         let fd = libc::open(cpath.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
-        if fd < 0 {
-            return;
+        if fd >= 0 {
+            let up_evs = [
+                InputEvent { tv_sec: 0, tv_usec: 0, ev_type: EV_KEY, code: KEY_FOD_TRAN, value: 0 },
+                InputEvent { tv_sec: 0, tv_usec: 0, ev_type: EV_SYN, code: 0, value: 0 },
+            ];
+            let up_bytes = std::slice::from_raw_parts(
+                up_evs.as_ptr() as *const u8,
+                std::mem::size_of_val(&up_evs),
+            );
+            let _ = libc::write(fd, up_bytes.as_ptr() as *const libc::c_void, up_bytes.len());
+            std::thread::sleep(std::time::Duration::from_millis(8));
+            let dn_evs = [
+                InputEvent { tv_sec: 0, tv_usec: 0, ev_type: EV_KEY, code: KEY_FOD_TRAN, value: 1 },
+                InputEvent { tv_sec: 0, tv_usec: 0, ev_type: EV_SYN, code: 0, value: 0 },
+            ];
+            let dn_bytes = std::slice::from_raw_parts(
+                dn_evs.as_ptr() as *const u8,
+                std::mem::size_of_val(&dn_evs),
+            );
+            let _ = libc::write(fd, dn_bytes.as_ptr() as *const libc::c_void, dn_bytes.len());
+            libc::close(fd);
         }
-        let evs = [
-            InputEvent { tv_sec: 0, tv_usec: 0, ev_type: EV_KEY, code: KEY_FOD_TRAN, value: 1 },
-            InputEvent { tv_sec: 0, tv_usec: 0, ev_type: EV_SYN, code: 0, value: 0 },
-        ];
-        let bytes = std::slice::from_raw_parts(
-            evs.as_ptr() as *const u8,
-            std::mem::size_of_val(&evs),
-        );
-        let _ = libc::write(fd, bytes.as_ptr() as *const libc::c_void, bytes.len());
-        libc::close(fd);
     }
+    std::thread::sleep(std::time::Duration::from_millis(12));
+    SYNTH_REINJECT.store(false, Ordering::SeqCst);
 }
 
 /// Lightweight geometric recognizer for Full-Screen AOD drawing gestures (O, V, M, W).
@@ -624,6 +637,9 @@ fn evdev_fod_watch() {
                             }
                             EV_KEY => {
                                 if ev.code == KEY_FOD_TRAN {
+                                    if SYNTH_REINJECT.load(Ordering::SeqCst) {
+                                        continue;
+                                    }
                                     if ev.value == 1 {
                                         tracking = false;
                                         stroke.clear();
