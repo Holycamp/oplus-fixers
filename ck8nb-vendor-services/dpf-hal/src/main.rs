@@ -296,8 +296,15 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 #[inline]
+fn fod_allowed_now() -> bool {
+    !(LOGDR_ACTIVE.load(Ordering::Relaxed)
+        && KEYGUARD_UNLOCKED.load(Ordering::SeqCst)
+        && !IN_APP_FP.load(Ordering::SeqCst))
+}
+
+#[inline]
 fn trigger_hbm_now() {
-    if DOZE_DISABLING.load(Ordering::SeqCst) {
+    if DOZE_DISABLING.load(Ordering::SeqCst) || !fod_allowed_now() {
         return;
     }
     if DOWN.load(Ordering::SeqCst) && !LIT.swap(true, Ordering::SeqCst) {
@@ -378,9 +385,8 @@ fn handle_fod_up() {
     WAKE_PENDING.store(false, Ordering::SeqCst);
     TOO_FAST_RETRIES.store(0, Ordering::SeqCst);
     stop_cpu_boost();
-    if LIT.swap(false, Ordering::SeqCst) {
-        let _ = hbm(false);
-    }
+    LIT.store(false, Ordering::SeqCst);
+    let _ = hbm(false);
 }
 
 /// Sends a clean `0 -> 1` pulse of `EV_KEY 195 (KEY_FOD_TRAN)` into `mtk-tpd` (`/dev/input/event3`)
@@ -842,10 +848,11 @@ fn fod_watch() {
                             LIT.store(false, Ordering::SeqCst);
                         }
                     } else if is_hbm && contains_bytes(msg, b"tran_lcm_hbm_store value= 1") {
-                        if !DOWN.load(Ordering::SeqCst) {
+                        if !DOWN.load(Ordering::SeqCst) || !fod_allowed_now() {
                             std::thread::spawn(|| {
                                 std::thread::sleep(std::time::Duration::from_millis(16));
-                                if !DOWN.load(Ordering::SeqCst) {
+                                if !DOWN.load(Ordering::SeqCst) || !fod_allowed_now() {
+                                    LIT.store(false, Ordering::SeqCst);
                                     let _ = hbm(false);
                                 }
                             });
@@ -954,10 +961,20 @@ fn keyguard_state_watch() {
             if contains_bytes(pkt, b"onKeyguardShowingChanged") {
                 if contains_bytes(pkt, b"keyguard show:false") {
                     KEYGUARD_UNLOCKED.store(true, Ordering::SeqCst);
+                    DOWN.store(false, Ordering::SeqCst);
+                    WAKE_PENDING.store(false, Ordering::SeqCst);
+                    TOO_FAST_RETRIES.store(0, Ordering::SeqCst);
                     stop_cpu_boost();
-                    if LIT.swap(false, Ordering::SeqCst) {
-                        let _ = hbm(false);
-                    }
+                    LIT.store(false, Ordering::SeqCst);
+                    let _ = hbm(false);
+                    std::thread::spawn(|| {
+                        std::thread::sleep(std::time::Duration::from_millis(45));
+                        if !fod_allowed_now() {
+                            DOWN.store(false, Ordering::SeqCst);
+                            LIT.store(false, Ordering::SeqCst);
+                            let _ = hbm(false);
+                        }
+                    });
                 } else if contains_bytes(pkt, b"keyguard show:true") {
                     KEYGUARD_UNLOCKED.store(false, Ordering::SeqCst);
                 }
@@ -969,21 +986,27 @@ fn keyguard_state_watch() {
                     IN_APP_FP.store(true, Ordering::SeqCst);
                 } else if contains_bytes(pkt, b"[Finishing]") {
                     IN_APP_FP.store(false, Ordering::SeqCst);
+                    if !fod_allowed_now() {
+                        DOWN.store(false, Ordering::SeqCst);
+                        LIT.store(false, Ordering::SeqCst);
+                        let _ = hbm(false);
+                    }
                 }
             } else if contains_bytes(pkt, b"GF_ERROR_TOO_FAST") {
                 if DOWN.load(Ordering::SeqCst)
+                    && fod_allowed_now()
                     && TOO_FAST_RETRIES.fetch_add(1, Ordering::SeqCst) < 2
                 {
                     logging::info("GF_ERROR_TOO_FAST while DOWN -> reinjecting 0->1 FOD pulse");
                     std::thread::spawn(|| {
                         std::thread::sleep(std::time::Duration::from_millis(18));
-                        if DOWN.load(Ordering::SeqCst) {
+                        if DOWN.load(Ordering::SeqCst) && fod_allowed_now() {
                             if !LIT.load(Ordering::SeqCst) {
                                 trigger_hbm_now();
                             }
                             reinject_fod_down_into_tpd();
                             std::thread::sleep(std::time::Duration::from_millis(20));
-                            if DOWN.load(Ordering::SeqCst) && LIT.load(Ordering::SeqCst) {
+                            if DOWN.load(Ordering::SeqCst) && LIT.load(Ordering::SeqCst) && fod_allowed_now() {
                                 send_full_hbm_uevent();
                             }
                         }
