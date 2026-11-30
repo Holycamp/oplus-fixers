@@ -19,13 +19,14 @@ use bindings::{BnDisplayPanelFeature, IDisplayPanelFeature};
 use rsbinder::{hub, BinderResult, Interface, ProcessState, StatusCode};
 use std::ffi::CString;
 use std::io::Read;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const HBM_NODE: &str = "/sys/kernel/tran_display/lcm_hbm_state";
 const AOD_GESTURE_PATH: &str = "/dev/ck8nb_aod_gesture";
 const FOD_WAKE_TS_PATH: &str = "/dev/ck8nb_fod_wake_ts";
 const XIA_BRIGHTNESS_BIN: &str = "/vendor/bin/hw/vendor.xia.display.adaptor-V7@1.2-service";
+const EV_SYN: u16 = 0x00;
 const EV_KEY: u16 = 0x01;
 const EV_ABS: u16 = 0x03;
 const KEY_FOD_TRAN: u16 = 195;   // 0x00c3 FocalTech FOD down/up
@@ -157,6 +158,8 @@ static LAST_WAKE_MS: AtomicU64 = AtomicU64::new(0);
 static KEYGUARD_UNLOCKED: AtomicBool = AtomicBool::new(false);
 static IN_APP_FP: AtomicBool = AtomicBool::new(false);
 static LOGDR_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TOO_FAST_RETRIES: AtomicU8 = AtomicU8::new(0);
+static SYNTH_REINJECT: AtomicBool = AtomicBool::new(false);
 
 fn now_ms() -> u64 {
     static BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -372,10 +375,46 @@ fn handle_fod_down() {
 fn handle_fod_up() {
     DOWN.store(false, Ordering::SeqCst);
     WAKE_PENDING.store(false, Ordering::SeqCst);
+    TOO_FAST_RETRIES.store(0, Ordering::SeqCst);
     stop_cpu_boost();
     if LIT.swap(false, Ordering::SeqCst) {
         let _ = hbm(false);
     }
+}
+
+/// Sends a clean `0 -> 1` pulse of `EV_KEY 195 (KEY_FOD_TRAN)` into `mtk-tpd` (`/dev/input/event3`)
+/// when FocalTech's wake mode-switch triggers a spurious `GF_ERROR_TOO_FAST` while the finger is still down.
+fn reinject_fod_down_into_tpd() {
+    let path = find_touch_evdev();
+    let Ok(cpath) = CString::new(path.as_str()) else { return };
+    SYNTH_REINJECT.store(true, Ordering::SeqCst);
+    unsafe {
+        let fd = libc::open(cpath.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+        if fd >= 0 {
+            let up_evs = [
+                InputEvent { tv_sec: 0, tv_usec: 0, ev_type: EV_KEY, code: KEY_FOD_TRAN, value: 0 },
+                InputEvent { tv_sec: 0, tv_usec: 0, ev_type: EV_SYN, code: 0, value: 0 },
+            ];
+            let up_bytes = std::slice::from_raw_parts(
+                up_evs.as_ptr() as *const u8,
+                std::mem::size_of_val(&up_evs),
+            );
+            let _ = libc::write(fd, up_bytes.as_ptr() as *const libc::c_void, up_bytes.len());
+            std::thread::sleep(std::time::Duration::from_millis(8));
+            let dn_evs = [
+                InputEvent { tv_sec: 0, tv_usec: 0, ev_type: EV_KEY, code: KEY_FOD_TRAN, value: 1 },
+                InputEvent { tv_sec: 0, tv_usec: 0, ev_type: EV_SYN, code: 0, value: 0 },
+            ];
+            let dn_bytes = std::slice::from_raw_parts(
+                dn_evs.as_ptr() as *const u8,
+                std::mem::size_of_val(&dn_evs),
+            );
+            let _ = libc::write(fd, dn_bytes.as_ptr() as *const libc::c_void, dn_bytes.len());
+            libc::close(fd);
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(12));
+    SYNTH_REINJECT.store(false, Ordering::SeqCst);
 }
 
 /// Lightweight geometric recognizer for Full-Screen AOD drawing gestures (O, V, M, W).
@@ -568,6 +607,9 @@ fn evdev_fod_watch() {
                             }
                             EV_KEY => {
                                 if ev.code == KEY_FOD_TRAN {
+                                    if SYNTH_REINJECT.load(Ordering::SeqCst) {
+                                        continue;
+                                    }
                                     if ev.value == 1 {
                                         tracking = false;
                                         stroke.clear();
@@ -855,6 +897,25 @@ fn keyguard_state_watch() {
                     IN_APP_FP.store(true, Ordering::SeqCst);
                 } else if contains_bytes(pkt, b"[Finishing]") {
                     IN_APP_FP.store(false, Ordering::SeqCst);
+                }
+            } else if contains_bytes(pkt, b"GF_ERROR_TOO_FAST") {
+                if DOWN.load(Ordering::SeqCst)
+                    && TOO_FAST_RETRIES.fetch_add(1, Ordering::SeqCst) < 2
+                {
+                    logging::info("GF_ERROR_TOO_FAST while DOWN -> reinjecting 0->1 FOD pulse");
+                    std::thread::spawn(|| {
+                        std::thread::sleep(std::time::Duration::from_millis(18));
+                        if DOWN.load(Ordering::SeqCst) {
+                            if !LIT.load(Ordering::SeqCst) {
+                                trigger_hbm_now();
+                            }
+                            reinject_fod_down_into_tpd();
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                            if DOWN.load(Ordering::SeqCst) && LIT.load(Ordering::SeqCst) {
+                                send_full_hbm_uevent();
+                            }
+                        }
+                    });
                 }
             }
         }
