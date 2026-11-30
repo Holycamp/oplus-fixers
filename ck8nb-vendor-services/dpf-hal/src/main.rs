@@ -86,11 +86,12 @@ fn saved_policy_freqs() -> &'static Vec<(String, String, String)> {
         let mut out = Vec::new();
         for dir in BOOST_POLICIES {
             let min_path = format!("{dir}/scaling_min_freq");
+            let hw_min_path = format!("{dir}/cpuinfo_min_freq");
             let max_path = format!("{dir}/cpuinfo_max_freq");
-            if let (Ok(orig_min), Ok(max_freq)) =
-                (std::fs::read_to_string(&min_path), std::fs::read_to_string(&max_path))
+            if let (Ok(hw_min), Ok(max_freq)) =
+                (std::fs::read_to_string(&hw_min_path), std::fs::read_to_string(&max_path))
             {
-                let orig = orig_min.trim().to_string();
+                let orig = hw_min.trim().to_string();
                 let maxf = max_freq.trim().to_string();
                 if !orig.is_empty() && !maxf.is_empty() {
                     out.push((min_path, orig, maxf));
