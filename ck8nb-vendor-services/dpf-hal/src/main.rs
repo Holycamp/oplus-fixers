@@ -761,9 +761,10 @@ fn fod_watch() {
                             } else if !IN_DOZE.load(Ordering::SeqCst)
                                 && !DOZE_DISABLING.load(Ordering::SeqCst)
                             {
-                                // Only clear SCREEN_OFF here; let lcm_prepare end / panel_doze_disable end
-                                // trigger force_hbm_after_wake() so HBM doesn't flap 1->0->1 before LCM is ready.
                                 SCREEN_OFF.store(false, Ordering::SeqCst);
+                                if WAKE_PENDING.swap(false, Ordering::SeqCst) {
+                                    force_hbm_after_wake();
+                                }
                             }
                         }
                     }
@@ -880,9 +881,6 @@ fn fod_state_watch() {
                 }
             } else if contains_bytes(pkt, b"sendCommand, command<10>, extras<1>") {
                 FOD_ARMED.store(true, Ordering::SeqCst);
-            } else if contains_bytes(pkt, b"event<2> don't have handler") {
-                // GF_HAL rejected finger-down because no auth session is active -> disarm immediately
-                disarm_fod();
             }
         }
 
