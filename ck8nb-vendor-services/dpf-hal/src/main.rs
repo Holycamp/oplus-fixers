@@ -18,8 +18,7 @@ mod logging;
 use bindings::{BnDisplayPanelFeature, IDisplayPanelFeature};
 use rsbinder::{hub, BinderResult, Interface, ProcessState, StatusCode};
 use std::ffi::CString;
-use std::io::{BufRead, BufReader, Read};
-use std::process::{Command, Stdio};
+use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -794,66 +793,104 @@ unsafe fn lseek_end(f: &std::fs::File) {
     lseek(f.as_raw_fd(), 0, 2);
 }
 
-/// Event-driven, 0% idle CPU watcher for FOD armed/disarmed state via filtered logcat.
-/// Works seamlessly even when Xia `OPlus-Brightness-Adaptor` owns `IDisplayPanelFeature/default`.
-fn fod_state_watch() {
-    loop {
-        let child = Command::new("/system/bin/logcat")
-            .args([
-                "-b",
-                "main",
-                "-T",
-                "1",
-                "-s",
-                "SystemUi--Keyguard:I",
-                "BiometricScheduler:D",
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn();
-
-        let mut child = match child {
-            Ok(c) => c,
-            Err(e) => {
-                LOGCAT_MONITOR_ACTIVE.store(false, Ordering::SeqCst);
-                logging::error(&format!("fod_state_watch: spawn logcat failed: {e}"));
-                std::thread::sleep(std::time::Duration::from_secs(10));
+/// Direct `/dev/socket/logdr` (SOCK_SEQPACKET) watcher — zero `/system/bin/logcat` exec,
+/// 100% Treble/VNDK safe, and 0.0% idle CPU (blocks in kernel `recv()`).
+/// Keeps `FOD_ARMED` accurate even when Xia `OPlus-Brightness-Adaptor` owns `IDisplayPanelFeature/default`.
+fn open_logdr_socket() -> Option<i32> {
+    let sock_types = [libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, libc::SOCK_STREAM | libc::SOCK_CLOEXEC];
+    for st in sock_types {
+        unsafe {
+            let fd = libc::socket(libc::AF_UNIX, st, 0);
+            if fd < 0 {
                 continue;
             }
-        };
-
-        if let Some(stdout) = child.stdout.take() {
-            LOGCAT_MONITOR_ACTIVE.store(true, Ordering::SeqCst);
-            logging::info("fod_state_watch active (Home Screen FOD/CPU-boost gating enabled)");
-            let reader = BufReader::new(stdout);
-            for line in reader.lines().map_while(Result::ok) {
-                if line.contains("OnScreenFingerprintIcon-->setVisibility VISIBLE") {
-                    FOD_ARMED.store(true, Ordering::SeqCst);
-                } else if line.contains("OnScreenFingerprintIcon-->setVisibility INVISIBLE")
-                    || line.contains("OnScreenFingerprintIcon-->setVisibility GONE")
-                {
-                    disarm_fod();
-                } else if line.contains("onKeyguardShowingChanged") {
-                    if line.contains("keyguard show:false") {
-                        disarm_fod();
-                    } else if line.contains("keyguard show:true") {
-                        FOD_ARMED.store(true, Ordering::SeqCst);
-                    }
-                } else if line.contains("BiometricScheduler")
-                    && (line.contains("FingerprintAuthenticationClient")
-                        || line.contains("FingerprintEnrollClient"))
-                {
-                    if line.contains("[Starting") {
-                        FOD_ARMED.store(true, Ordering::SeqCst);
-                    } else if line.contains("[Finishing]") {
-                        disarm_fod();
-                    }
+            let mut addr: libc::sockaddr_un = std::mem::zeroed();
+            addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            let path = b"/dev/socket/logdr ";
+            for (i, &b) in path.iter().enumerate() {
+                addr.sun_path[i] = b as libc::c_char;
+            }
+            let addr_len = (std::mem::size_of::<libc::sa_family_t>() + path.len()) as libc::socklen_t;
+            if libc::connect(
+                fd,
+                &addr as *const libc::sockaddr_un as *const libc::sockaddr,
+                addr_len,
+            ) == 0
+            {
+                let req = b"stream tail=1 lids=0";
+                let wr = libc::write(fd, req.as_ptr() as *const libc::c_void, req.len());
+                if wr == req.len() as isize {
+                    return Some(fd);
                 }
             }
+            libc::close(fd);
         }
-        let _ = child.wait();
+    }
+    None
+}
+
+fn fod_state_watch() {
+    let mut buf = vec![0u8; 8192];
+    loop {
+        let Some(fd) = open_logdr_socket() else {
+            LOGCAT_MONITOR_ACTIVE.store(false, Ordering::SeqCst);
+            logging::error("fod_state_watch: connect /dev/socket/logdr failed; retrying in 5s");
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            continue;
+        };
+
+        LOGCAT_MONITOR_ACTIVE.store(true, Ordering::SeqCst);
+        logging::info("fod_state_watch active via /dev/socket/logdr (Home Screen FOD/CPU-boost gating enabled)");
+
+        loop {
+            let n = unsafe {
+                libc::recv(
+                    fd,
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    buf.len(),
+                    0,
+                )
+            };
+            if n <= 0 {
+                break;
+            }
+            let pkt = &buf[..n as usize];
+
+            // Fast-path filter: ignore packets unrelated to Keyguard FOD / BiometricScheduler / GF_HAL
+            if contains_bytes(pkt, b"OnScreenFingerprintIcon-->setVisibility") {
+                if contains_bytes(pkt, b"VISIBLE") && !contains_bytes(pkt, b"INVISIBLE") {
+                    FOD_ARMED.store(true, Ordering::SeqCst);
+                } else if contains_bytes(pkt, b"INVISIBLE") || contains_bytes(pkt, b"GONE") {
+                    disarm_fod();
+                }
+            } else if contains_bytes(pkt, b"onKeyguardShowingChanged") {
+                if contains_bytes(pkt, b"keyguard show:false") {
+                    disarm_fod();
+                } else if contains_bytes(pkt, b"keyguard show:true") {
+                    FOD_ARMED.store(true, Ordering::SeqCst);
+                }
+            } else if contains_bytes(pkt, b"BiometricScheduler")
+                && (contains_bytes(pkt, b"FingerprintAuthenticationClient")
+                    || contains_bytes(pkt, b"FingerprintEnrollClient"))
+            {
+                if contains_bytes(pkt, b"[Starting") {
+                    FOD_ARMED.store(true, Ordering::SeqCst);
+                } else if contains_bytes(pkt, b"[Finishing]") {
+                    disarm_fod();
+                }
+            } else if contains_bytes(pkt, b"sendCommand, command<10>, extras<1>") {
+                FOD_ARMED.store(true, Ordering::SeqCst);
+            } else if contains_bytes(pkt, b"event<2> don't have handler") {
+                // GF_HAL rejected finger-down because no auth session is active -> disarm immediately
+                disarm_fod();
+            }
+        }
+
+        unsafe {
+            libc::close(fd);
+        }
         LOGCAT_MONITOR_ACTIVE.store(false, Ordering::SeqCst);
-        std::thread::sleep(std::time::Duration::from_secs(3));
+        std::thread::sleep(std::time::Duration::from_secs(2));
     }
 }
 
