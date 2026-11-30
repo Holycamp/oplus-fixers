@@ -271,9 +271,9 @@ fn send_full_hbm_uevent() {
 fn announce_hbm_direct() {
     std::thread::spawn(|| {
         // 4, 22, 55ms for instant Screen-On / Fullscreen AOD;
-        // 120, 200, 280ms catch cold wake on No AOD / Normal AOD / Seamless AOD once Keyguard starts GF_HAL.
-        // Stops immediately the moment finger lifts or unlocks (DOWN == false).
-        for delay in [4u64, 18, 33, 65, 80, 80] {
+        // 120..1050ms catch slow cold wakes on No AOD / Normal AOD when Keyguard takes 500-900ms to arm GF_HAL.
+        // Stops immediately the moment finger lifts or unlocks (DOWN == false || LIT == false).
+        for delay in [4u64, 18, 33, 65, 80, 100, 150, 150, 200, 250] {
             std::thread::sleep(std::time::Duration::from_millis(delay));
             if DOWN.load(Ordering::SeqCst) && LIT.load(Ordering::SeqCst) {
                 send_full_hbm_uevent();
@@ -326,6 +326,28 @@ fn mark_fod_wake_ts() {
                 b"/dev/ck8nb_fod_wake_ts ".as_ptr() as *const libc::c_char,
                 0o666,
             );
+        }
+    }
+}
+
+fn arm_fod() {
+    FOD_ARMED.store(true, Ordering::SeqCst);
+    // If finger is already held down from a cold screen-off/AOD wake, immediately sync FULL_HBM_SET
+    // the exact millisecond Keyguard / GF_HAL arms so it unlocks without needing a 2nd tap!
+    if DOWN.load(Ordering::SeqCst) {
+        if LIT.load(Ordering::SeqCst) {
+            send_full_hbm_uevent();
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                if DOWN.load(Ordering::SeqCst) && LIT.load(Ordering::SeqCst) {
+                    send_full_hbm_uevent();
+                }
+            });
+        } else if !SCREEN_OFF.load(Ordering::SeqCst)
+            && !IN_DOZE.load(Ordering::SeqCst)
+            && !DOZE_DISABLING.load(Ordering::SeqCst)
+        {
+            trigger_hbm_now();
         }
     }
 }
@@ -860,7 +882,7 @@ fn fod_state_watch() {
             // Fast-path filter: ignore packets unrelated to Keyguard FOD / BiometricScheduler / GF_HAL
             if contains_bytes(pkt, b"OnScreenFingerprintIcon-->setVisibility") {
                 if contains_bytes(pkt, b"VISIBLE") && !contains_bytes(pkt, b"INVISIBLE") {
-                    FOD_ARMED.store(true, Ordering::SeqCst);
+                    arm_fod();
                 } else if contains_bytes(pkt, b"INVISIBLE") || contains_bytes(pkt, b"GONE") {
                     disarm_fod();
                 }
@@ -868,19 +890,19 @@ fn fod_state_watch() {
                 if contains_bytes(pkt, b"keyguard show:false") {
                     disarm_fod();
                 } else if contains_bytes(pkt, b"keyguard show:true") {
-                    FOD_ARMED.store(true, Ordering::SeqCst);
+                    arm_fod();
                 }
             } else if contains_bytes(pkt, b"BiometricScheduler")
                 && (contains_bytes(pkt, b"FingerprintAuthenticationClient")
                     || contains_bytes(pkt, b"FingerprintEnrollClient"))
             {
                 if contains_bytes(pkt, b"[Starting") {
-                    FOD_ARMED.store(true, Ordering::SeqCst);
+                    arm_fod();
                 } else if contains_bytes(pkt, b"[Finishing]") {
                     disarm_fod();
                 }
             } else if contains_bytes(pkt, b"sendCommand, command<10>, extras<1>") {
-                FOD_ARMED.store(true, Ordering::SeqCst);
+                arm_fod();
             }
         }
 
