@@ -5,5 +5,5 @@ edition = "2021"
 build = false
 
 [dependencies]
-rsbinder = "0.4"
+rsbinder = "0.13"
 libc = "0.2"

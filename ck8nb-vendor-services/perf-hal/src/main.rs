@@ -144,7 +144,10 @@ fn main() {
     let _ = read_proc_stat_totals().map(|s| {
         *PREV_CPU_STAT.lock().unwrap_or_else(|e| e.into_inner()) = Some(s);
     });
-    ProcessState::init_default();
+    if let Err(e) = ProcessState::init_default() {
+        log_info(&format!("binder init failed: {e:?}"));
+        std::process::exit(1);
+    }
     ProcessState::start_thread_pool();
     let binder = Binder::new_with_stability(PerfService, Stability::Vintf);
     match hub::add_service(SERVICE_NAME, binder.as_binder()) {

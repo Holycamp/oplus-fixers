@@ -75,7 +75,10 @@ impl rsbinder::Remotable for UrccService {
 
 fn main() {
     log_info("OplusUrccHal (IUrcc V1) starting");
-    ProcessState::init_default();
+    if let Err(e) = ProcessState::init_default() {
+        log_info(&format!("binder init failed: {e:?}"));
+        std::process::exit(1);
+    }
     ProcessState::start_thread_pool();
     let binder = Binder::new_with_stability(UrccService, Stability::Vintf);
     match hub::add_service(SERVICE_NAME, binder.as_binder()) {
