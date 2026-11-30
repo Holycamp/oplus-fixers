@@ -4,7 +4,7 @@
 
 use rsbinder::{
     hub, Binder, Interface, Parcel, ProcessState, Result as BinderResult, Stability, StatusCode,
-    TransactionCode, FIRST_CALL_TRANSACTION,
+    TransactionCode, FIRST_CALL_TRANSACTION, INTERFACE_TRANSACTION, LAST_CALL_TRANSACTION,
 };
 use std::ffi::CString;
 use std::io::Write;
@@ -59,7 +59,11 @@ impl rsbinder::Remotable for UrccService {
                 reply.write(&INTERFACE_HASH)?;
                 Ok(())
             }
-            c if c >= FIRST_CALL_TRANSACTION => {
+            INTERFACE_TRANSACTION => {
+                reply.write(DESCRIPTOR)?;
+                Ok(())
+            }
+            c if (FIRST_CALL_TRANSACTION..=LAST_CALL_TRANSACTION).contains(&c) => {
                 reply.write(&0i32)?;
                 reply.write(&0i32)?;
                 Ok(())
