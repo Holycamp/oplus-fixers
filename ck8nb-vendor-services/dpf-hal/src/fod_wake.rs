@@ -1,5 +1,5 @@
-//! Pure-HAL Screen-Off / AOD FOD Wake & Gesture Key Helper via `/dev/uinput`.
-//! Pre-creates the uinput device at boot for 0ms first-tap latency (`KEY_WAKEUP` + `KEY_F4`).
+//! Pure-HAL Screen-Off / AOD FOD Wake Helper via `/dev/uinput` (`KEY_WAKEUP`).
+//! Pre-creates the uinput device at boot for 0ms first-tap latency.
 
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -11,7 +11,6 @@ use std::time::Duration;
 const EV_SYN: u16 = 0x00;
 const EV_KEY: u16 = 0x01;
 const SYN_REPORT: u16 = 0x00;
-const KEY_F4: u16 = 62;
 const KEY_WAKEUP: u16 = 143;
 
 const UI_SET_EVBIT: libc::c_int = 0x40045564;
@@ -54,7 +53,6 @@ fn ensure_uinput_device(guard: &mut Option<std::fs::File>) -> bool {
     unsafe {
         libc::ioctl(fd, UI_SET_EVBIT, EV_KEY as libc::c_int);
         libc::ioctl(fd, UI_SET_KEYBIT, KEY_WAKEUP as libc::c_int);
-        libc::ioctl(fd, UI_SET_KEYBIT, KEY_F4 as libc::c_int);
     }
 
     let mut dev = UinputUserDev {
@@ -114,7 +112,7 @@ fn emit_event(f: &mut std::fs::File, ev_type: u16, code: u16, value: i32) {
     let _ = f.write_all(bytes);
 }
 
-fn inject_key(keycode: u16) -> bool {
+pub fn inject_wakeup() -> bool {
     let mut guard = match UINPUT_FD.lock() {
         Ok(g) => g,
         Err(_) => return false,
@@ -123,18 +121,10 @@ fn inject_key(keycode: u16) -> bool {
         return false;
     }
     if let Some(ref mut f) = *guard {
-        emit_event(f, EV_KEY, keycode, 1);
+        emit_event(f, EV_KEY, KEY_WAKEUP, 1);
         emit_event(f, EV_SYN, SYN_REPORT, 0);
-        emit_event(f, EV_KEY, keycode, 0);
+        emit_event(f, EV_KEY, KEY_WAKEUP, 0);
         emit_event(f, EV_SYN, SYN_REPORT, 0);
     }
     true
-}
-
-pub fn inject_wakeup() -> bool {
-    inject_key(KEY_WAKEUP)
-}
-
-pub fn inject_f4() -> bool {
-    inject_key(KEY_F4)
 }
