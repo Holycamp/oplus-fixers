@@ -1,12 +1,12 @@
 [package]
 name = "vendor-oplus-charger-v12"
-version.workspace = true
-edition.workspace = true
+version = "2.0.0"
+edition = "2021"
 
 [[bin]]
 name = "vendor.oplus.hardware.charger-V12-service"
 path = "src/main.rs"
 
 [dependencies]
-rsbinder.workspace = true
-libc.workspace = true
+rsbinder = "0.13"
+libc = "0.2"
