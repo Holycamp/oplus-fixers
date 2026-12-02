@@ -168,27 +168,27 @@ impl ICharger for ChargerService {
     // Logged so the calls ColorOS makes for bypass charging / charge limit can be mapped from logcat
     // (tag of this service, lines "call ...").
     fn r#setChargerControl(&self, data: &str) -> BinderResult<i32> {
-        tracing::info!("call setChargerControl({data:?})");
+        tracing::debug!("call setChargerControl({data:?})");
         Ok(0)
     }
     fn r#setCustomSelectChgMode(&self, mode: i32, enable: bool) -> BinderResult<i32> {
-        tracing::info!("call setCustomSelectChgMode({mode}, {enable})");
+        tracing::debug!("call setCustomSelectChgMode({mode}, {enable})");
         Ok(0)
     }
     fn r#setPsyMmiChgEn(&self, data: &str) -> BinderResult<i32> {
-        tracing::info!("call setPsyMmiChgEn({data:?})");
+        tracing::debug!("call setPsyMmiChgEn({data:?})");
         Ok(0)
     }
     fn r#setSmartChgMode(&self, data: &str) -> BinderResult<i32> {
-        tracing::info!("call setSmartChgMode({data:?})");
+        tracing::debug!("call setSmartChgMode({data:?})");
         Ok(0)
     }
     fn r#setChargeEMMode(&self, data: &str) -> BinderResult<i32> {
-        tracing::info!("call setChargeEMMode({data:?})");
+        tracing::debug!("call setChargeEMMode({data:?})");
         Ok(0)
     }
     fn r#setShipMode(&self, data: &str) -> BinderResult<i32> {
-        tracing::info!("call setShipMode({data:?})");
+        tracing::debug!("call setShipMode({data:?})");
         Ok(0)
     }
 
@@ -427,7 +427,7 @@ impl ICharger for ChargerService {
         _caller_name: i32,
     ) -> BinderResult<i32> {
         let trimmed = extra.trim();
-        tracing::info!("call setChgConfig(flag={flag}, extra={extra:?})");
+        tracing::debug!("call setChgConfig(flag={flag}, extra={extra:?})");
         match flag {
             5 => {
                 // Set charge limit target SOC (e.g. 80)
@@ -475,40 +475,6 @@ fn main() -> anyhow::Result<()> {
 
     // Initial cache population so service has valid values immediately
     TranssionState::update_cache(TranssionState::resolve());
-
-    // Spawn background worker thread to decouple binder IPC from kernel sysfs I/O
-    std::thread::Builder::new()
-        .name("tran-chg-worker".into())
-        .spawn(|| {
-            let mut last_online = false;
-            let mut fast_poll_cycles: u32 = 0;
-
-            loop {
-                let snapshot = TranssionState::resolve();
-                let current_online = snapshot.online;
-
-                // When transitioning to plugged in, run high-frequency polling (50ms)
-                // for 5 seconds (100 cycles) to instantly catch voltage & wattage ramp-up
-                if current_online && !last_online {
-                    fast_poll_cycles = 100;
-                }
-                last_online = current_online;
-
-                TranssionState::update_cache(snapshot);
-
-                let sleep_ms = if fast_poll_cycles > 0 {
-                    fast_poll_cycles -= 1;
-                    50
-                } else if current_online {
-                    250
-                } else {
-                    400
-                };
-
-                std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
-            }
-        })
-        .expect("failed to spawn charger background worker");
 
     rsbinder::ProcessState::init_default().map_err(|error| {
         anyhow::anyhow!("failed to initialize Binder process state: {error}")

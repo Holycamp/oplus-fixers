@@ -309,24 +309,31 @@ pub struct TranssionState {
     pub usb_status: i32,
 }
 
-static CACHED_STATE: parking_lot::RwLock<Option<TranssionState>> =
+static CACHED_STATE: parking_lot::RwLock<Option<(std::time::Instant, TranssionState)>> =
     parking_lot::RwLock::new(None);
+
+// No background polling: state is re-read from sysfs only when a client asks and the cache is stale.
+const TTL_ONLINE_MS: u128 = 400;
+const TTL_OFFLINE_MS: u128 = 1000;
 
 impl TranssionState {
     pub fn current() -> Self {
         {
             let guard = CACHED_STATE.read();
-            if let Some(st) = guard.as_ref() {
-                return st.clone();
+            if let Some((ts, st)) = guard.as_ref() {
+                let ttl = if st.online { TTL_ONLINE_MS } else { TTL_OFFLINE_MS };
+                if ts.elapsed().as_millis() < ttl {
+                    return st.clone();
+                }
             }
         }
         let fresh = Self::resolve();
-        *CACHED_STATE.write() = Some(fresh.clone());
+        *CACHED_STATE.write() = Some((std::time::Instant::now(), fresh.clone()));
         fresh
     }
 
     pub fn update_cache(snapshot: Self) {
-        *CACHED_STATE.write() = Some(snapshot);
+        *CACHED_STATE.write() = Some((std::time::Instant::now(), snapshot));
     }
 
     fn normalize_voltage(raw: i32) -> i32 {
