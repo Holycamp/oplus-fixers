@@ -4,7 +4,7 @@ version = "2.0.0"
 edition = "2021"
 
 [[bin]]
-name = "vendor.oplus.hardware.charger-V12-service"
+name = "vendor-oplus-charger-v12"
 path = "src/main.rs"
 
 [dependencies]

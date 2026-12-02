@@ -38,7 +38,7 @@ jobs:
           if [ -d ck8nb-vendor-services/charger-v12/out ]; then
             cp ck8nb-vendor-services/charger-v12/out/* dist/vendor/bin/hw/
           else
-            cp ck8nb-vendor-services/charger-v12/target/aarch64-linux-android/release/vendor.oplus.hardware.charger-V12-service dist/vendor/bin/hw/
+            cp ck8nb-vendor-services/charger-v12/target/aarch64-linux-android/release/vendor-oplus-charger-v12 dist/vendor/bin/hw/vendor.oplus.hardware.charger-V12-service
           fi
           chmod 0755 dist/vendor/bin/hw/*
           ls -lh dist/vendor/bin/hw/
