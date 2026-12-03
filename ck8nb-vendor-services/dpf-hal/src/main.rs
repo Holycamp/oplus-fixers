@@ -143,6 +143,13 @@ impl IDisplayPanelFeature for Dpf {
 
     fn setDisplayPanelFeatureValue(&self, id: i32, values: &[i32]) -> BinderResult<i32> {
         let v0 = values.first().copied().unwrap_or(0);
+        if matches!(id, 22 | 23 | 28) {
+            logging::info(&format!(
+                "dpf set id={id} v0={v0} off={} shown={}",
+                SCREEN_OFF.load(Ordering::SeqCst),
+                FOD_SHOWN.load(Ordering::SeqCst)
+            ));
+        }
         match id {
             22 | 23 => {
                 if v0 != 0 {
@@ -246,6 +253,7 @@ fn watchdog_release() {
             && LIT.load(Ordering::SeqCst)
             && DOWN.load(Ordering::SeqCst)
         {
+            logging::info("watchdog release (no fod up in 2s)");
             handle_fod_up();
             fod_wake::inject_fod_up();
         }
@@ -278,6 +286,13 @@ fn start_panel_wake() {
 }
 
 fn handle_fod_down() {
+    logging::info(&format!(
+        "fod down off={} wake_pending={} shown={} armed_ms_left={}",
+        SCREEN_OFF.load(Ordering::SeqCst),
+        WAKE_PENDING.load(Ordering::SeqCst),
+        FOD_SHOWN.load(Ordering::SeqCst),
+        ARMED_UNTIL.load(Ordering::SeqCst).saturating_sub(now_ms())
+    ));
     boost_cpu_for_fod();
     if SCREEN_OFF.load(Ordering::SeqCst) {
         DOWN.store(true, Ordering::SeqCst);
@@ -466,6 +481,7 @@ fn fod_watch() {
                             let new_mode = text[i + 4..].trim();
                             let off = !new_mode.contains("TRAN_ACTIVE_MODE");
                             SCREEN_OFF.store(off, Ordering::SeqCst);
+                            logging::info(&format!("mode {new_mode} off={off}"));
                             if !off {
                                 arm();
                                 if WAKE_PENDING.swap(false, Ordering::SeqCst) {
