@@ -233,11 +233,31 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
+static HOLD_GEN: AtomicU64 = AtomicU64::new(0);
+
+// If the finger lifts while the touch IC is resuming after a screen-off press, the driver never
+// reports "fod finger up": HBM and the framework's pressed state stay on (logs: no up for 5 s,
+// no "disable color matrix for FOD"). Release after 2 s and send the missing KEY 195 up.
+fn watchdog_release() {
+    let gen = HOLD_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(2000));
+        if HOLD_GEN.load(Ordering::SeqCst) == gen
+            && LIT.load(Ordering::SeqCst)
+            && DOWN.load(Ordering::SeqCst)
+        {
+            handle_fod_up();
+            fod_wake::inject_fod_up();
+        }
+    });
+}
+
 #[inline]
 fn trigger_hbm_now() {
     if DOWN.load(Ordering::SeqCst) && !LIT.swap(true, Ordering::SeqCst) {
         if hbm(true) {
             announce_hbm_direct();
+            watchdog_release();
         } else {
             LIT.store(false, Ordering::SeqCst);
         }
