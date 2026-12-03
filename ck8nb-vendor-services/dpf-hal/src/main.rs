@@ -156,7 +156,8 @@ impl IDisplayPanelFeature for Dpf {
             }
             28 => {
                 if v0 != 0 {
-                    FOD_SHOWN.store(true, Ordering::SeqCst);
+                    // id 28 is a press request; 28=0 never cleared FOD_SHOWN, so latching it here
+                    // left the HAL armed until reboot. Only 22/23 track "FOD shown".
                     arm();
                     if !SCREEN_OFF.load(Ordering::SeqCst) {
                         DOWN.store(true, Ordering::SeqCst);
@@ -265,8 +266,9 @@ fn handle_fod_down() {
     } else if WAKE_PENDING.load(Ordering::SeqCst) {
         DOWN.store(true, Ordering::SeqCst);
     } else if armed() {
+        // No arm() here: a re-arm on every press kept the window open forever while tapping
+        // near the FOD zone in apps (stray HBM light).
         DOWN.store(true, Ordering::SeqCst);
-        arm();
         trigger_hbm_now();
     }
 }
