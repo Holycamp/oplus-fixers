@@ -91,7 +91,10 @@ fn hbm(on: bool) -> bool {
     std::fs::write(HBM_NODE, b).is_ok()
 }
 
-const ARM_MS: u64 = 60_000;
+// How long after a screen-on FOD presses may light HBM. ColorOS never sends feature ids 22/23/28 here
+// (logs: shown=false always), so this timer is the only lockscreen gate. 60 s let taps near the FOD
+// zone in apps light the panel; shorter = fewer stray lights but a late lockscreen press needs a re-wake.
+const ARM_MS: u64 = 15_000;
 static SCREEN_OFF: AtomicBool = AtomicBool::new(false);
 static FOD_SHOWN: AtomicBool = AtomicBool::new(false);
 static ARMED_UNTIL: AtomicU64 = AtomicU64::new(0);
@@ -285,6 +288,21 @@ fn start_panel_wake() {
     }
 }
 
+extern "C" {
+    fn __system_property_get(name: *const libc::c_char, value: *mut libc::c_char) -> libc::c_int;
+}
+
+// persist.ck8nb.fod_ui=1: screen-on presses light HBM only while SystemUI says the FOD UI is up
+// (hbmControl -> setDisplayPanelFeatureValue(22, 1), cleared by 22=0), not on the 15 s timer.
+// Read per press (a few us); unset or unreadable = old timer behaviour.
+fn ui_gated() -> bool {
+    let mut buf = [0 as libc::c_char; 92];
+    let n = unsafe {
+        __system_property_get(b"persist.ck8nb.fod_ui\0".as_ptr() as *const libc::c_char, buf.as_mut_ptr())
+    };
+    n == 1 && buf[0] == b'1' as libc::c_char
+}
+
 fn handle_fod_down() {
     logging::info(&format!(
         "fod down off={} wake_pending={} shown={} armed_ms_left={}",
@@ -300,7 +318,7 @@ fn handle_fod_down() {
         start_panel_wake();
     } else if WAKE_PENDING.load(Ordering::SeqCst) {
         DOWN.store(true, Ordering::SeqCst);
-    } else if armed() {
+    } else if (if ui_gated() { FOD_SHOWN.load(Ordering::SeqCst) } else { armed() }) {
         // No arm() here: a re-arm on every press kept the window open forever while tapping
         // near the FOD zone in apps (stray HBM light).
         DOWN.store(true, Ordering::SeqCst);
