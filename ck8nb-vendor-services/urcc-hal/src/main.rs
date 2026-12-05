@@ -19,8 +19,8 @@ const SERVICE_NAME: &str = "vendor.oplus.hardware.urcc.IUrcc/default";
 const INTERFACE_VERSION: i32 = 1;
 const INTERFACE_HASH: &str = "cae43655eaf0af39cbb6d273c5e2206eebe33a10";
 
-const TX_GET_INTERFACE_VERSION: TransactionCode = 0x00ff_fffe;
-const TX_GET_INTERFACE_HASH: TransactionCode = 0x00ff_fffd;
+const TX_GET_INTERFACE_VERSION: TransactionCode = 0x00ff_ffff; // FIRST_CALL_TRANSACTION + 16777214
+const TX_GET_INTERFACE_HASH: TransactionCode = 0x00ff_fffe;    // FIRST_CALL_TRANSACTION + 16777213
 const TX_INTERFACE: TransactionCode = 0x5f4e_5446; // INTERFACE_TRANSACTION ('_NTF')
 const LAST_USER_TX: TransactionCode = 0x00ff_fff0;
 
