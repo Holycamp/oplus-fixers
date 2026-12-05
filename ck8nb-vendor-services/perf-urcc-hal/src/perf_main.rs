@@ -10,6 +10,7 @@ use rsbinder::{
 use std::ffi::CString;
 use std::io::Write;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 const DESCRIPTOR: &str = "vendor.oplus.hardware.performance.IPerformance";
 const SERVICE_NAME: &str = "vendor.oplus.hardware.performance.IPerformance/default";
@@ -23,6 +24,7 @@ const TX_INTERFACE: TransactionCode = 0x5f4e_5446; // INTERFACE_TRANSACTION ('_N
 const LAST_USER_TX: TransactionCode = 0x00ff_fff0;
 
 static PREV_CPU_STAT: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+static CACHED_LOADING: Mutex<Option<(Instant, String)>> = Mutex::new(None);
 
 #[link(name = "log")]
 extern "C" {
@@ -74,6 +76,14 @@ fn read_cpufreq_fallback_pct() -> u32 {
 }
 
 fn live_cpu_loading_string() -> String {
+    {
+        let cache = CACHED_LOADING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((ts, ref val)) = *cache {
+            if ts.elapsed() < Duration::from_millis(500) {
+                return val.clone();
+            }
+        }
+    }
     let pct = if let Some((total, idle)) = read_proc_stat_totals() {
         let mut guard = PREV_CPU_STAT.lock().unwrap_or_else(|e| e.into_inner());
         let res = if let Some((pt, pi)) = *guard {
@@ -93,7 +103,9 @@ fn live_cpu_loading_string() -> String {
     } else {
         read_cpufreq_fallback_pct()
     };
-    format!("cur_cpuloading:{pct}")
+    let out = format!("cur_cpuloading:{pct}");
+    *CACHED_LOADING.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), out.clone()));
+    out
 }
 
 struct PerfService;

@@ -53,9 +53,17 @@ fn init_fast_fds() {
     }
 }
 
-/// Holds `/dev/cpu_dma_latency` at 0us for 400ms so MT6891 cores stay awake during FOD scan + unlock.
+static BOOST_STOP: AtomicBool = AtomicBool::new(false);
+
+fn stop_cpu_boost() {
+    BOOST_STOP.store(true, Ordering::SeqCst);
+}
+
+/// Holds `/dev/cpu_dma_latency` at 0us during active FOD unlock (max 400ms),
+/// releasing within 10ms the moment the finger lifts or the phone unlocks.
 fn boost_cpu_for_fod() {
     static BOOST_ACTIVE: AtomicBool = AtomicBool::new(false);
+    BOOST_STOP.store(false, Ordering::SeqCst);
     if BOOST_ACTIVE.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -68,7 +76,12 @@ fn boost_cpu_for_fod() {
             if fd >= 0 {
                 let zero: i32 = 0;
                 let _ = libc::write(fd, &zero as *const i32 as *const libc::c_void, 4);
-                std::thread::sleep(std::time::Duration::from_millis(400));
+                for _ in 0..40 {
+                    if BOOST_STOP.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
                 libc::close(fd);
             }
         }
@@ -251,7 +264,7 @@ fn trigger_hbm_now() {
 /// captures a crisp optical frame and unlocks on the very first SOFOD touch.
 fn reinject_fod_down_into_tpd() {
     let path = find_touch_evdev();
-    let Ok(cpath) = CString::new(path.as_str()) else { return };
+    let Ok(cpath) = CString::new(path) else { return };
     SYNTH_REINJECT.store(true, Ordering::SeqCst);
     unsafe {
         let fd = libc::open(cpath.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
@@ -357,6 +370,7 @@ fn handle_fod_down() {
 }
 
 fn handle_fod_up() {
+    stop_cpu_boost();
     DOWN.store(false, Ordering::SeqCst);
     WAKE_PENDING.store(false, Ordering::SeqCst);
     SOFOD_WAKE_ACTIVE.store(false, Ordering::SeqCst);
@@ -366,17 +380,21 @@ fn handle_fod_up() {
     }
 }
 
-fn find_touch_evdev() -> String {
-    for i in 0..16 {
-        let name_path = format!("/sys/class/input/event{i}/device/name");
-        if let Ok(name) = std::fs::read_to_string(&name_path) {
-            let n = name.trim();
-            if n.contains("mtk-tpd") || n.contains("fts") || n.contains("touch") {
-                return format!("/dev/input/event{i}");
+fn find_touch_evdev() -> &'static str {
+    static PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        for i in 0..16 {
+            let name_path = format!("/sys/class/input/event{i}/device/name");
+            if let Ok(name) = std::fs::read_to_string(&name_path) {
+                let n = name.trim();
+                if n.contains("mtk-tpd") || n.contains("fts") || n.contains("touch") {
+                    return format!("/dev/input/event{i}");
+                }
             }
         }
-    }
-    "/dev/input/event3".to_string()
+        "/dev/input/event3".to_string()
+    })
+    .as_str()
 }
 
 /// Direct `mtk-tpd` evdev watcher:

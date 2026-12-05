@@ -1,22 +1,20 @@
 // IOplusTouch V2 HAL for Transsion tran_touch / FocalTech (Tecno CK8nB).
-// Full-Screen AOD Touch + Fast DT2W & Screen-Off/AOD Drawing Gestures (O, V, M, W):
-// - Reads software-recognized Full-Screen AOD gestures from `/dev/ck8nb_aod_gesture` (written by dpf-hal)
-//   before falling back to hardware `fts_gesture_buf` (used on normal black-screen off).
-// - Zero background threads, zero idle CPU.
+// Full-Screen AOD Touch + Fast DT2W & Screen-Off Gestures:
+// - Declares support for `NODE_SINGLE_TAP` (flag=22, used by ColorOS Full-Screen AOD touch)
+//   in addition to `flag=1` (Double-Tap), `flag=2` (Gesture Info), `flag=21` (Gesture Mask), `flag=85`.
+// - Full gesture table programmed once at boot; lightweight `al1` + `cc1` + `fp1` poke on AOD entry.
 mod bindings;
 mod logging;
 
 use rsbinder::{hub, BinderResult, Interface, ProcessState, Strong};
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use bindings::{BnOplusTouch, IOplusTouch, IOplusTouchEventCallback, OplusTouchInfo, OplusTouchStatus};
 
 const SERVICE_NAME: &str = "vendor.oplus.hardware.touch.IOplusTouch/default";
 const GESTURE_FN: &str = "/proc/gesture_function";
 const GESTURE_STATE: &str = "/proc/gesture_state";
-const AOD_GESTURE_PATH: &str = "/dev/ck8nb_aod_gesture";
 
 const NODE_DOUBLE_TAP: i32 = 1;
 const NODE_GESTURE_INFO: i32 = 2;
@@ -27,24 +25,6 @@ const FTS_BUF: &str = "/sys/devices/platform/soc/11015000.i2c/i2c-0/0-0038/fts_g
 
 static DT2W: AtomicBool = AtomicBool::new(true);
 const DOUBLE_TAP_INFO: &str = "1,0:0,0:0,0:0,0:0,0:0,0:0,0";
-
-fn unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-fn read_aod_soft_gesture() -> Option<String> {
-    let raw = fs::read_to_string(AOD_GESTURE_PATH).ok()?;
-    let _ = fs::remove_file(AOD_GESTURE_PATH);
-    let (ts_str, payload) = raw.trim().split_once('|')?;
-    let ts: u64 = ts_str.parse().ok()?;
-    if unix_ms().saturating_sub(ts) <= 2500 && !payload.is_empty() {
-        return Some(payload.to_string());
-    }
-    None
-}
 
 fn gesture_type(code: u32) -> Option<u32> {
     match code {
@@ -135,9 +115,6 @@ fn read_direct_fts_gesture() -> Option<String> {
 }
 
 fn gesture_info() -> String {
-    if let Some(aod_g) = read_aod_soft_gesture() {
-        return aod_g;
-    }
     if let Some(direct) = read_direct_fts_gesture() {
         return direct;
     }
@@ -167,6 +144,14 @@ fn init_all_gestures() {
 }
 
 fn arm_aod_touch_fast() -> bool {
+    static LAST_ARM_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let now = BASE.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+    let prev = LAST_ARM_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(prev) < 500 && DT2W.load(Ordering::Relaxed) {
+        return true;
+    }
+    LAST_ARM_MS.store(now, Ordering::Relaxed);
     DT2W.store(true, Ordering::Relaxed);
     let _ = fs::write(GESTURE_FN, "al1");
     let _ = fs::write(GESTURE_FN, "fp1");
@@ -196,27 +181,23 @@ impl IOplusTouch for TouchHal {
     }
 
     fn touchReadNodeFile(&self, _d: i32, flag: i32) -> BinderResult<String> {
-        let out = match flag {
+        let v = match flag {
             NODE_DOUBLE_TAP | NODE_DOUBLE_TAP_INDEP | NODE_SINGLE_TAP => {
-                if DT2W.load(Ordering::Relaxed) { "1".to_string() } else { "0".to_string() }
+                if DT2W.load(Ordering::Relaxed) { "1" } else { "0" }.to_string()
             }
             NODE_GESTURE_INFO => gesture_info(),
-            NODE_85 => "0".to_string(),
-            _ => String::new(),
+            _ => String::from("0"),
         };
-        Ok(out)
+        Ok(v)
     }
 
-    fn touchWriteNodeFile(&self, _d: i32, flag: i32, info: &str) -> BinderResult<i32> {
-        let ok = match flag {
+    fn touchWriteNodeFile(&self, _d: i32, flag: i32, _info: &str) -> BinderResult<i32> {
+        match flag {
             NODE_DOUBLE_TAP | NODE_DOUBLE_TAP_INDEP | NODE_SINGLE_TAP => {
-                let on = info.trim() != "0";
-                DT2W.store(on, Ordering::Relaxed);
-                if on { arm_aod_touch_fast() } else { true }
+                Ok(if arm_aod_touch_fast() { 0 } else { -1 })
             }
-            _ => true,
-        };
-        Ok(if ok { 0 } else { -1 })
+            _ => Ok(0),
+        }
     }
 
     fn touchWriteBtInfo(&self, _d: i32, _flag: i32, _info: &str) -> BinderResult<i32> {
@@ -246,7 +227,7 @@ impl IOplusTouch for TouchHal {
 fn main() {
     logging::init();
     logging::init_rsbinder_logger();
-    logging::info(concat!("touch-hal build ", env!("CARGO_PKG_VERSION"), " (AOD gestures + max-speed touch)"));
+    logging::info(concat!("touch-hal build ", env!("CARGO_PKG_VERSION"), " (max-speed AOD touch)"));
     if let Err(e) = ProcessState::init_default() {
         logging::error(&format!("binder init failed: {e:?}"));
         std::process::exit(1);
