@@ -304,6 +304,19 @@ fn force_hbm_after_wake() {
                 if DOWN.load(Ordering::SeqCst) && LIT.load(Ordering::SeqCst) {
                     send_full_hbm_uevent();
                 }
+                // Cold No-AOD fallback: if finger is STILL held down after 160ms without unlocking
+                // (e.g. Goodix HAL armed slightly after panel wake), send one more clean FOD pulse.
+                std::thread::sleep(std::time::Duration::from_millis(160));
+                if DOWN.load(Ordering::SeqCst) && SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst) {
+                    if !LIT.load(Ordering::SeqCst) {
+                        trigger_hbm_now();
+                    }
+                    reinject_fod_down_into_tpd();
+                    std::thread::sleep(std::time::Duration::from_millis(18));
+                    if DOWN.load(Ordering::SeqCst) && LIT.load(Ordering::SeqCst) {
+                        send_full_hbm_uevent();
+                    }
+                }
             }
         });
     }
@@ -440,11 +453,14 @@ fn evdev_fod_watch() {
                                         }
                                     }
                                 } else if ev.code == BTN_TOUCH && ev.value == 0 {
-                                    // Physical finger lift off the glass MUST always clear DOWN/LIT/HBM,
-                                    // even if it happens fast during SOFOD wake or SYNTH_REINJECT!
-                                    if DOWN.load(Ordering::SeqCst)
-                                        || LIT.load(Ordering::SeqCst)
-                                        || SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst)
+                                    // Ignore FocalTech's spurious touch-reset BTN_TOUCH=0 during cold wake;
+                                    // once awake, physical finger lift always clears DOWN/LIT/HBM (even during SYNTH_REINJECT).
+                                    if !SCREEN_OFF.load(Ordering::SeqCst)
+                                        && !IN_DOZE.load(Ordering::SeqCst)
+                                        && !WAKE_PENDING.load(Ordering::SeqCst)
+                                        && (DOWN.load(Ordering::SeqCst)
+                                            || LIT.load(Ordering::SeqCst)
+                                            || SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst))
                                     {
                                         handle_fod_up();
                                     }
