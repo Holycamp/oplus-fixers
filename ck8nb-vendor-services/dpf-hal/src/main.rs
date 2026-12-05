@@ -97,6 +97,9 @@ static LIT: AtomicBool = AtomicBool::new(false);
 static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
 static RETRY_PENDING: AtomicBool = AtomicBool::new(false);
 static LAST_WAKE_MS: AtomicU64 = AtomicU64::new(0);
+static SOFOD_WAKE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SYNTH_REINJECT: AtomicBool = AtomicBool::new(false);
+static SOFOD_REINJECTED: AtomicBool = AtomicBool::new(false);
 
 fn now_ms() -> u64 {
     static BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -243,14 +246,78 @@ fn trigger_hbm_now() {
     }
 }
 
+/// Sends a clean `0 -> 1` pulse of `EV_KEY 195 (KEY_FOD_TRAN)` into `mtk-tpd`
+/// once the panel has finished waking and HBM is solidly lit, so Goodix HAL
+/// captures a crisp optical frame and unlocks on the very first SOFOD touch.
+fn reinject_fod_down_into_tpd() {
+    let path = find_touch_evdev();
+    let Ok(cpath) = CString::new(path.as_str()) else { return };
+    SYNTH_REINJECT.store(true, Ordering::SeqCst);
+    unsafe {
+        let fd = libc::open(cpath.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+        if fd >= 0 {
+            let write_ev = |ev_type: u16, code: u16, value: i32| {
+                let ev = InputEvent { tv_sec: 0, tv_usec: 0, ev_type, code, value };
+                let _ = libc::write(
+                    fd,
+                    &ev as *const InputEvent as *const libc::c_void,
+                    std::mem::size_of::<InputEvent>(),
+                );
+            };
+            write_ev(EV_KEY, KEY_FOD_TRAN, 0);
+            write_ev(0, 0, 0); // EV_SYN / SYN_REPORT
+            std::thread::sleep(std::time::Duration::from_millis(8));
+            if DOWN.load(Ordering::SeqCst) {
+                write_ev(EV_KEY, KEY_FOD_TRAN, 1);
+                write_ev(0, 0, 0);
+            }
+            libc::close(fd);
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(8));
+    SYNTH_REINJECT.store(false, Ordering::SeqCst);
+}
+
+fn force_hbm_after_wake() {
+    if !DOWN.load(Ordering::SeqCst) {
+        return;
+    }
+    // Always re-apply HBM after panel wake / first backlight write (prevents blink-off)
+    LIT.store(false, Ordering::SeqCst);
+    trigger_hbm_now();
+
+    // If this wake was a SOFOD press, re-inject one clean FOD down pulse after HBM settles
+    // so Goodix HAL unlocks immediately without needing a second touch on lockscreen.
+    if SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst) && !SOFOD_REINJECTED.swap(true, Ordering::SeqCst) {
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(28));
+            if DOWN.load(Ordering::SeqCst) && SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst) {
+                if !LIT.load(Ordering::SeqCst) {
+                    trigger_hbm_now();
+                }
+                reinject_fod_down_into_tpd();
+                std::thread::sleep(std::time::Duration::from_millis(18));
+                if DOWN.load(Ordering::SeqCst) && LIT.load(Ordering::SeqCst) {
+                    send_full_hbm_uevent();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(35));
+                if DOWN.load(Ordering::SeqCst) && LIT.load(Ordering::SeqCst) {
+                    send_full_hbm_uevent();
+                }
+            }
+        });
+    }
+}
+
 fn start_panel_wake() {
     if !WAKE_PENDING.swap(true, Ordering::SeqCst) {
         LAST_WAKE_MS.store(now_ms(), Ordering::SeqCst);
         fod_wake::inject_wakeup();
         std::thread::spawn(|| {
-            std::thread::sleep(std::time::Duration::from_millis(120));
+            // 280ms fallback so we NEVER race ahead of No-AOD lcm_setbacklight_cmdq (prevents blink)
+            std::thread::sleep(std::time::Duration::from_millis(280));
             if WAKE_PENDING.swap(false, Ordering::SeqCst) {
-                trigger_hbm_now();
+                force_hbm_after_wake();
             }
         });
     }
@@ -258,8 +325,10 @@ fn start_panel_wake() {
 
 fn handle_fod_down() {
     if SCREEN_OFF.load(Ordering::SeqCst) || IN_DOZE.load(Ordering::SeqCst) {
-        // SOFOD (Screen OFF / AOD): instant wake + HBM just like before
+        // SOFOD (Screen OFF / AOD): instant wake + clean post-wake HBM & Goodix pulse
         boost_cpu_for_fod();
+        SOFOD_WAKE_ACTIVE.store(true, Ordering::SeqCst);
+        SOFOD_REINJECTED.store(false, Ordering::SeqCst);
         DOWN.store(true, Ordering::SeqCst);
         start_panel_wake();
     } else if WAKE_PENDING.load(Ordering::SeqCst) {
@@ -277,6 +346,8 @@ fn handle_fod_down() {
 fn handle_fod_up() {
     DOWN.store(false, Ordering::SeqCst);
     WAKE_PENDING.store(false, Ordering::SeqCst);
+    SOFOD_WAKE_ACTIVE.store(false, Ordering::SeqCst);
+    SOFOD_REINJECTED.store(false, Ordering::SeqCst);
     if LIT.swap(false, Ordering::SeqCst) {
         let _ = hbm(false);
     }
@@ -343,6 +414,9 @@ fn evdev_fod_watch() {
                             }
                             EV_KEY => {
                                 if ev.code == KEY_FOD_TRAN {
+                                    if SYNTH_REINJECT.load(Ordering::SeqCst) {
+                                        continue;
+                                    }
                                     if ev.value == 1 {
                                         handle_fod_down();
                                     } else if ev.value == 0 {
@@ -426,8 +500,9 @@ fn fod_watch() {
                         IN_DOZE.store(false, Ordering::SeqCst);
                         SCREEN_OFF.store(false, Ordering::SeqCst);
                         arm();
-                        if WAKE_PENDING.swap(false, Ordering::SeqCst) {
-                            trigger_hbm_now();
+                        let was_pending = WAKE_PENDING.swap(false, Ordering::SeqCst);
+                        if was_pending || (DOWN.load(Ordering::SeqCst) && SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst)) {
+                            force_hbm_after_wake();
                         }
                     }
 
@@ -446,6 +521,10 @@ fn fod_watch() {
                                     trigger_hbm_now();
                                 });
                             }
+                        }
+                    } else if is_hbm && contains_bytes(msg, b"tran_lcm_hbm_store value= 0") {
+                        if DOWN.load(Ordering::SeqCst) {
+                            LIT.store(false, Ordering::SeqCst);
                         }
                     } else if is_hbm && contains_bytes(msg, b"tran_lcm_hbm_store value= 1") {
                         if !DOWN.load(Ordering::SeqCst) {
@@ -475,10 +554,12 @@ fn fod_watch() {
                         }
                     }
 
-                    if is_fod && contains_bytes(msg, b"fod finger down") {
-                        handle_fod_down();
-                    } else if is_fod && contains_bytes(msg, b"fod finger up") {
-                        handle_fod_up();
+                    if !SYNTH_REINJECT.load(Ordering::SeqCst) {
+                        if is_fod && contains_bytes(msg, b"fod finger down") {
+                            handle_fod_down();
+                        } else if is_fod && contains_bytes(msg, b"fod finger up") {
+                            handle_fod_up();
+                        }
                     }
                 }
                 Err(e) if e.raw_os_error() == Some(32) => continue,
