@@ -136,15 +136,31 @@ impl rsbinder::Remotable for UrccService {
                 Ok(())
             }
             c if (FIRST_CALL_TRANSACTION..=LAST_USER_TX).contains(&c) => {
-                // Strip AIDL interface descriptor token first before reading arguments!
+                // Strip AIDL interface descriptor token, then scan all 4-byte-aligned words in
+                // the Parcel (handles UahMutiResStateRequest's String + int32[] layout cleanly).
                 let _ = data.read_interface_token();
-                let arg0: i32 = data.read().unwrap_or(0);
-                if arg0 == RES_GPU_BUSY_PERCENTAGE {
+                let mut found_pct_fmt = false;
+                let mut found_num_fmt = false;
+                for _ in 0..64 {
+                    match data.read::<i32>() {
+                        Ok(w) if w == RES_GPU_BUSY_PERCENTAGE => {
+                            found_pct_fmt = true;
+                            break;
+                        }
+                        Ok(w) if w == RES_GPU_MEASURE_LOADING => {
+                            found_num_fmt = true;
+                            break;
+                        }
+                        Ok(_) => continue,
+                        Err(_) => break,
+                    }
+                }
+                if found_pct_fmt {
                     let s = format!("{}%", read_live_gpu_pct());
                     reply.write(&0i32)?;
                     reply.write(&s)?;
                     return Ok(());
-                } else if arg0 == RES_GPU_MEASURE_LOADING {
+                } else if found_num_fmt {
                     let s = format!("{}", read_live_gpu_pct());
                     reply.write(&0i32)?;
                     reply.write(&s)?;
