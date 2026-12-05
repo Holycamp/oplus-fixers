@@ -99,6 +99,7 @@ static SCREEN_OFF: AtomicBool = AtomicBool::new(false);
 static FOD_SHOWN: AtomicBool = AtomicBool::new(false);
 static ARMED_UNTIL: AtomicU64 = AtomicU64::new(0);
 static DOWN: AtomicBool = AtomicBool::new(false);
+static LAST_DOWN_MS: AtomicU64 = AtomicU64::new(0);
 static LIT: AtomicBool = AtomicBool::new(false);
 static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
 static RETRY_PENDING: AtomicBool = AtomicBool::new(false);
@@ -265,13 +266,18 @@ fn watchdog_release() {
 
 #[inline]
 fn trigger_hbm_now() {
-    if DOWN.load(Ordering::SeqCst) && !LIT.swap(true, Ordering::SeqCst) {
+    let down = DOWN.load(Ordering::SeqCst);
+    let was_lit = LIT.swap(true, Ordering::SeqCst);
+    logging::info(&format!("trigger hbm down={down} was_lit={was_lit}"));
+    if down && !was_lit {
         if hbm(true) {
             announce_hbm_direct();
             watchdog_release();
         } else {
             LIT.store(false, Ordering::SeqCst);
         }
+    } else if !down {
+        LIT.store(false, Ordering::SeqCst);
     }
 }
 
@@ -288,19 +294,11 @@ fn start_panel_wake() {
     }
 }
 
-extern "C" {
-    fn __system_property_get(name: *const libc::c_char, value: *mut libc::c_char) -> libc::c_int;
-}
-
-// persist.ck8nb.fod_ui=1: screen-on presses light HBM only while SystemUI says the FOD UI is up
+// persist.sys.dpfhal.fod_ui=1: screen-on presses light HBM only while SystemUI says the FOD UI is up
 // (hbmControl -> setDisplayPanelFeatureValue(22, 1), cleared by 22=0), not on the 15 s timer.
 // Read per press (a few us); unset or unreadable = old timer behaviour.
 fn ui_gated() -> bool {
-    let mut buf = [0 as libc::c_char; 92];
-    let n = unsafe {
-        __system_property_get(b"persist.ck8nb.fod_ui\0".as_ptr() as *const libc::c_char, buf.as_mut_ptr())
-    };
-    n == 1 && buf[0] == b'1' as libc::c_char
+    logging::get_prop(b"persist.sys.dpfhal.fod_ui\0").as_deref() == Some("1")
 }
 
 fn handle_fod_down() {
@@ -312,6 +310,11 @@ fn handle_fod_down() {
         ARMED_UNTIL.load(Ordering::SeqCst).saturating_sub(now_ms())
     ));
     boost_cpu_for_fod();
+    // Two watcher threads report each press within ms; only a press >150 ms after the last is new.
+    let t = now_ms();
+    if t.saturating_sub(LAST_DOWN_MS.swap(t, Ordering::SeqCst)) > 150 {
+        LIT.store(false, Ordering::SeqCst);
+    }
     if SCREEN_OFF.load(Ordering::SeqCst) {
         DOWN.store(true, Ordering::SeqCst);
         arm();
@@ -327,6 +330,7 @@ fn handle_fod_down() {
 }
 
 fn handle_fod_up() {
+    logging::info(&format!("fod up lit={}", LIT.load(Ordering::SeqCst)));
     DOWN.store(false, Ordering::SeqCst);
     WAKE_PENDING.store(false, Ordering::SeqCst);
     if LIT.swap(false, Ordering::SeqCst) {
