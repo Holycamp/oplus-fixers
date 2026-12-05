@@ -12,6 +12,7 @@
 mod bindings;
 mod fod_wake;
 mod gfpatch;
+mod icon_watch;
 mod logging;
 
 use rsbinder::{hub, BinderResult, Interface, ProcessState, StatusCode};
@@ -294,11 +295,10 @@ fn start_panel_wake() {
     }
 }
 
-// persist.sys.dpfhal.fod_ui=1: screen-on presses light HBM only while SystemUI says the FOD UI is up
-// (hbmControl -> setDisplayPanelFeatureValue(22, 1), cleared by 22=0), not on the 15 s timer.
-// Read per press (a few us); unset or unreadable = old timer behaviour.
-fn ui_gated() -> bool {
-    logging::get_prop(b"persist.sys.dpfhal.fod_ui\0").as_deref() == Some("1")
+// Screen-on presses light HBM only while SystemUI's FOD icon window exists (icon_watch). No timers:
+// if the icon state is unknown (log unreadable, no icon event seen yet) nothing lights.
+fn screen_on_allowed() -> bool {
+    icon_watch::state() == icon_watch::SHOWN
 }
 
 fn handle_fod_down() {
@@ -321,7 +321,7 @@ fn handle_fod_down() {
         start_panel_wake();
     } else if WAKE_PENDING.load(Ordering::SeqCst) {
         DOWN.store(true, Ordering::SeqCst);
-    } else if (if ui_gated() { FOD_SHOWN.load(Ordering::SeqCst) } else { armed() }) {
+    } else if screen_on_allowed() {
         // No arm() here: a re-arm on every press kept the window open forever while tapping
         // near the FOD zone in apps (stray HBM light).
         DOWN.store(true, Ordering::SeqCst);
@@ -573,6 +573,7 @@ fn main() {
         std::process::exit(1);
     }
     std::thread::spawn(fod_wake::init);
+    std::thread::spawn(icon_watch::run);
     std::thread::spawn(gfpatch::run);
     std::thread::spawn(evdev_fod_watch);
     std::thread::spawn(fod_watch);
