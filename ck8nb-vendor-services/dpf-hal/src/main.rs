@@ -439,6 +439,15 @@ fn evdev_fod_watch() {
                                             last_tap_y = cur_y;
                                         }
                                     }
+                                } else if ev.code == BTN_TOUCH && ev.value == 0 {
+                                    // Physical finger lift off the glass MUST always clear DOWN/LIT/HBM,
+                                    // even if it happens fast during SOFOD wake or SYNTH_REINJECT!
+                                    if DOWN.load(Ordering::SeqCst)
+                                        || LIT.load(Ordering::SeqCst)
+                                        || SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst)
+                                    {
+                                        handle_fod_up();
+                                    }
                                 }
                             }
                             _ => {}
@@ -554,12 +563,13 @@ fn fod_watch() {
                         }
                     }
 
-                    if !SYNTH_REINJECT.load(Ordering::SeqCst) {
-                        if is_fod && contains_bytes(msg, b"fod finger down") {
-                            handle_fod_down();
-                        } else if is_fod && contains_bytes(msg, b"fod finger up") {
-                            handle_fod_up();
-                        }
+                    if is_fod && contains_bytes(msg, b"fod finger up") {
+                        handle_fod_up();
+                    } else if !SYNTH_REINJECT.load(Ordering::SeqCst)
+                        && is_fod
+                        && contains_bytes(msg, b"fod finger down")
+                    {
+                        handle_fod_down();
                     }
                 }
                 Err(e) if e.raw_os_error() == Some(32) => continue,
@@ -667,9 +677,18 @@ fn fod_icon_visibility_watch() {
             if contains_bytes(pkt, b"OnScreenFingerprintIcon") {
                 if contains_bytes(pkt, b"Not drawing due to not visible") {
                     FOD_SHOWN.store(false, Ordering::SeqCst);
-                    if LIT.swap(false, Ordering::SeqCst) {
-                        let _ = hbm(false);
-                    }
+                    handle_fod_up();
+                    // Double-check 35ms later in case a racing backlight/reinject write fired right before unlock
+                    std::thread::spawn(|| {
+                        std::thread::sleep(std::time::Duration::from_millis(35));
+                        if !FOD_SHOWN.load(Ordering::SeqCst)
+                            && !SCREEN_OFF.load(Ordering::SeqCst)
+                            && !IN_DOZE.load(Ordering::SeqCst)
+                        {
+                            LIT.store(false, Ordering::SeqCst);
+                            let _ = hbm(false);
+                        }
+                    });
                 } else if contains_bytes(pkt, b"Start draw")
                     || contains_bytes(pkt, b"Resumed drawing")
                 {
