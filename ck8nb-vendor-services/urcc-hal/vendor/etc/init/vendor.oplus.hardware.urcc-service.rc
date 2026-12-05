@@ -1,4 +1,9 @@
+on post-fs-data
+    mkdir /data/vendor/urcc 0777 system system
+    mkdir /data/vendor/uah 0777 system system
+
 service vendor.oplus.urcc /vendor/bin/hw/vendor.oplus.hardware.urcc-service
+    interface aidl vendor.oplus.hardware.urcc.IUrcc/default
     class hal
     user root
     group root system
