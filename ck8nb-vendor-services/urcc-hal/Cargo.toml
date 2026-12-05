@@ -1,8 +1,11 @@
 [package]
 name = "ck8nb-urcc-hal"
-version = "0.1.0"
+version = "2.5.0"
 edition = "2021"
-build = false
+
+[[bin]]
+name = "vendor-oplus-urcc-service"
+path = "src/main.rs"
 
 [dependencies]
 rsbinder = "0.13"

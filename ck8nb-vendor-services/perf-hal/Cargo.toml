@@ -1,8 +1,11 @@
 [package]
 name = "ck8nb-perf-hal"
-version = "0.1.0"
+version = "2.1.0"
 edition = "2021"
-build = false
+
+[[bin]]
+name = "vendor-oplus-performance-service"
+path = "src/main.rs"
 
 [dependencies]
 rsbinder = "0.13"
