@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 const DESCRIPTOR: &str = "vendor.oplus.hardware.urcc.IUrcc";
 const SERVICE_NAME: &str = "vendor.oplus.hardware.urcc.IUrcc/default";
 const INTERFACE_VERSION: i32 = 1;
-const INTERFACE_HASH: &str = "notfrozen";
+const INTERFACE_HASH: &str = "cae43655eaf0af39cbb6d273c5e2206eebe33a10";
 
 const TX_GET_INTERFACE_VERSION: TransactionCode = 0x00ff_fffe;
 const TX_GET_INTERFACE_HASH: TransactionCode = 0x00ff_fffd;
@@ -136,9 +136,8 @@ impl rsbinder::Remotable for UrccService {
                 Ok(())
             }
             c if (FIRST_CALL_TRANSACTION..=LAST_USER_TX).contains(&c) => {
-                // Strip AIDL interface descriptor token, then scan all 4-byte-aligned words in
-                // the Parcel (handles UahMutiResStateRequest's String + int32[] layout cleanly).
-                let _ = data.read_interface_token();
+                // rsbinder already strips the interface token before on_transact();
+                // scan all 4-byte-aligned words directly to catch int32[] { 0x01020220 / 0x01020240 }.
                 let mut found_pct_fmt = false;
                 let mut found_num_fmt = false;
                 for _ in 0..64 {
@@ -156,7 +155,8 @@ impl rsbinder::Remotable for UrccService {
                     }
                 }
                 if found_pct_fmt {
-                    let s = format!("{}%", read_live_gpu_pct());
+                    let pct = read_live_gpu_pct();
+                    let s = format!("{pct}%");
                     reply.write(&0i32)?;
                     reply.write(&s)?;
                     return Ok(());
