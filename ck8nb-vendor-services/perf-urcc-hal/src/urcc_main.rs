@@ -136,7 +136,8 @@ impl rsbinder::Remotable for UrccService {
                 Ok(())
             }
             c if (FIRST_CALL_TRANSACTION..=LAST_USER_TX).contains(&c) => {
-                // Check if this is urccGetResState(resId, ...) for GPU % in CPU Vitalization
+                // Strip AIDL interface descriptor token first before reading arguments!
+                let _ = data.read_interface_token();
                 let arg0: i32 = data.read().unwrap_or(0);
                 if arg0 == RES_GPU_BUSY_PERCENTAGE {
                     let s = format!("{}%", read_live_gpu_pct());
