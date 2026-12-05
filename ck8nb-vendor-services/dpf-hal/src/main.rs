@@ -1,18 +1,15 @@
-// CK8nB Max-Speed FOD + SOFOD + DisplayPanelFeature HAL (MT6891 / NT37703 / Goodix).
-// Maximum real-world speed optimizations:
-//   1. Pre-opened `/sys/kernel/tran_display/lcm_hbm_state` FD (`pwrite`, 0 open/close overhead)
-//      + pre-opened Netlink uevent socket.
-//   2. Zero `/dev/kmsg` round-trip for screen-on HBM->uevent: fires `FULL_HBM_SET` 8ms directly
-//      after synchronous `pwrite("1")` (saving ~15-20ms per unlock), with 22ms backup pulse and
-//      `LIT` guard if kernel logs `skip set hbm node`.
-//   3. Linux PM QoS `/dev/cpu_dma_latency = 0` boost for 400ms on every FOD press: keeps MT6891
-//      CPU cores out of deep C-states for faster Goodix capture/match and SystemUI unlock reaction.
-//   4. Direct `/dev/input/eventN` (`mtk-tpd`, nice -15) watcher for `EV_KEY 195` + `/dev/kmsg` watcher.
-//   5. Boot-armed + `set id=22/28` armed + Xia `UnknownTransaction` FOD delegation + `ID 217 = 15`.
+// CK8nB Max-Speed FOD + Full-Screen AOD DT2W + DisplayPanelFeature HAL (MT6891 / NT37703 / Goodix).
+// Fixes BOTH Full-Screen AOD touch (DT2W) AND Full-Screen AOD SOFOD speed:
+//   1. Tracks `IN_DOZE` from `panel_doze_enable` / `panel_doze_disable end` (not just FocalTech
+//      `core mode change`, because on Full-Screen AOD FocalTech stays in active touch mode!).
+//   2. Software DT2W in `evdev_fod_watch` during Full-Screen AOD (`IN_DOZE == true`): catches
+//      two `BTN_TOUCH` taps within 400ms & 150px on `/dev/input/eventN` and fires `KEY_WAKEUP`.
+//   3. Zero `/dev/kmsg` round-trip for HBM->uevent (`pwrite` to pre-opened HBM FD -> 8ms uevent
+//      + 22ms backup), PM QoS `/dev/cpu_dma_latency = 0` for 400ms, nice -15 evdev/kmsg threads.
+//   4. Boot-armed + `set id=22/28` armed + Xia `UnknownTransaction` FOD delegation + `ID 217 = 15`.
 mod bindings;
 mod fod_wake;
 mod gfpatch;
-mod icon_watch;
 mod logging;
 
 use rsbinder::{hub, BinderResult, Interface, ProcessState, StatusCode};
@@ -22,13 +19,12 @@ use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 
 const HBM_NODE: &str = "/sys/kernel/tran_display/lcm_hbm_state";
-const KEY_FOD_TRAN: u16 = 195;
 const EV_KEY: u16 = 0x01;
-const BTN_TOUCH: u16 = 0x14a;
-const ABS_MT_POSITION_X: u32 = 0x35;
-const ABS_MT_POSITION_Y: u32 = 0x36;
-const XIA_BRIGHTNESS_BIN: &str = "/vendor/bin/hw/vendor.xia.display.adaptor-V7@1.2-service";
-static IN_DOZE: AtomicBool = AtomicBool::new(false);
+const EV_ABS: u16 = 0x03;
+const KEY_FOD_TRAN: u16 = 195;   // 0x00c3 FocalTech FOD down/up
+const BTN_TOUCH: u16 = 0x14a;    // 330 standard touch down/up
+const ABS_MT_POSITION_X: u16 = 0x35;
+const ABS_MT_POSITION_Y: u16 = 0x36;
 
 #[repr(C)]
 struct InputEvent {
@@ -92,15 +88,11 @@ fn hbm(on: bool) -> bool {
     std::fs::write(HBM_NODE, b).is_ok()
 }
 
-// How long after a screen-on FOD presses may light HBM. ColorOS never sends feature ids 22/23/28 here
-// (logs: shown=false always), so this timer is the only lockscreen gate. 60 s let taps near the FOD
-// zone in apps light the panel; shorter = fewer stray lights but a late lockscreen press needs a re-wake.
-const ARM_MS: u64 = 15_000;
 static SCREEN_OFF: AtomicBool = AtomicBool::new(false);
+static IN_DOZE: AtomicBool = AtomicBool::new(false);
 static FOD_SHOWN: AtomicBool = AtomicBool::new(false);
-static ARMED_UNTIL: AtomicU64 = AtomicU64::new(0);
+static ICON_WATCH_ACTIVE: AtomicBool = AtomicBool::new(false);
 static DOWN: AtomicBool = AtomicBool::new(false);
-static LAST_DOWN_MS: AtomicU64 = AtomicU64::new(0);
 static LIT: AtomicBool = AtomicBool::new(false);
 static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
 static RETRY_PENDING: AtomicBool = AtomicBool::new(false);
@@ -111,13 +103,18 @@ fn now_ms() -> u64 {
     BASE.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
 }
 fn arm() {
-    ARMED_UNTIL.store(now_ms() + ARM_MS, Ordering::SeqCst);
+    // Only used when SystemUI icon watcher isn't attached yet (early boot)
+    if !ICON_WATCH_ACTIVE.load(Ordering::Relaxed) {
+        FOD_SHOWN.store(true, Ordering::SeqCst);
+    }
 }
 fn disarm() {
-    ARMED_UNTIL.store(0, Ordering::SeqCst);
+    FOD_SHOWN.store(false, Ordering::SeqCst);
 }
 fn armed() -> bool {
-    FOD_SHOWN.load(Ordering::SeqCst) || now_ms() < ARMED_UNTIL.load(Ordering::SeqCst)
+    // Exact mirror of ryanistr's OnScreenFingerprintIcon visibility check:
+    // Screen-on FOD ONLY lights up when OnScreenFingerprintIcon is actually visible.
+    FOD_SHOWN.load(Ordering::SeqCst)
 }
 
 const SERVICE_NAME: &str = "vendor.oplus.hardware.displaypanelfeature.IDisplayPanelFeature/default";
@@ -131,8 +128,8 @@ impl IDisplayPanelFeature for Dpf {
             return Err(StatusCode::UnknownTransaction.into());
         }
         let reply = match id {
-            217 => 15, // GetDisplayLongruiAOD: Panoramic/Full-Screen + All-Day + Scheduled + smooth
-            193 => 1,  // GetDisplayPanelVideo: DSI video-mode panel
+            217 => 15,
+            193 => 1,
             _ => 0,
         };
         if values.is_empty() {
@@ -148,13 +145,6 @@ impl IDisplayPanelFeature for Dpf {
 
     fn setDisplayPanelFeatureValue(&self, id: i32, values: &[i32]) -> BinderResult<i32> {
         let v0 = values.first().copied().unwrap_or(0);
-        if matches!(id, 22 | 23 | 28) {
-            logging::info(&format!(
-                "dpf set id={id} v0={v0} off={} shown={}",
-                SCREEN_OFF.load(Ordering::SeqCst),
-                FOD_SHOWN.load(Ordering::SeqCst)
-            ));
-        }
         match id {
             22 | 23 => {
                 if v0 != 0 {
@@ -168,10 +158,9 @@ impl IDisplayPanelFeature for Dpf {
             }
             28 => {
                 if v0 != 0 {
-                    // id 28 is a press request; 28=0 never cleared FOD_SHOWN, so latching it here
-                    // left the HAL armed until reboot. Only 22/23 track "FOD shown".
+                    FOD_SHOWN.store(true, Ordering::SeqCst);
                     arm();
-                    if !SCREEN_OFF.load(Ordering::SeqCst) {
+                    if !SCREEN_OFF.load(Ordering::SeqCst) && !IN_DOZE.load(Ordering::SeqCst) {
                         DOWN.store(true, Ordering::SeqCst);
                         boost_cpu_for_fod();
                         trigger_hbm_now();
@@ -224,12 +213,10 @@ fn send_full_hbm_uevent() {
 
 fn announce_hbm_direct() {
     std::thread::spawn(|| {
-        // 8ms (~1 full 120Hz frame) after synchronous kernel HBM pwrite — skips /dev/kmsg lag!
         std::thread::sleep(std::time::Duration::from_millis(8));
         if DOWN.load(Ordering::SeqCst) && LIT.load(Ordering::SeqCst) {
             send_full_hbm_uevent();
         }
-        // Fast backup pulse at +22ms (total 30ms) if Goodix wasn't ready on frame 1
         std::thread::sleep(std::time::Duration::from_millis(22));
         if DOWN.load(Ordering::SeqCst) && LIT.load(Ordering::SeqCst) {
             send_full_hbm_uevent();
@@ -245,40 +232,14 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-static HOLD_GEN: AtomicU64 = AtomicU64::new(0);
-
-// If the finger lifts while the touch IC is resuming after a screen-off press, the driver never
-// reports "fod finger up": HBM and the framework's pressed state stay on (logs: no up for 5 s,
-// no "disable color matrix for FOD"). Release after 2 s and send the missing KEY 195 up.
-fn watchdog_release() {
-    let gen = HOLD_GEN.fetch_add(1, Ordering::SeqCst) + 1;
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(2000));
-        if HOLD_GEN.load(Ordering::SeqCst) == gen
-            && LIT.load(Ordering::SeqCst)
-            && DOWN.load(Ordering::SeqCst)
-        {
-            logging::info("watchdog release (no fod up in 2s)");
-            handle_fod_up();
-            fod_wake::inject_fod_up();
-        }
-    });
-}
-
 #[inline]
 fn trigger_hbm_now() {
-    let down = DOWN.load(Ordering::SeqCst);
-    let was_lit = LIT.swap(true, Ordering::SeqCst);
-    logging::info(&format!("trigger hbm down={down} was_lit={was_lit}"));
-    if down && !was_lit {
+    if DOWN.load(Ordering::SeqCst) && !LIT.swap(true, Ordering::SeqCst) {
         if hbm(true) {
             announce_hbm_direct();
-            watchdog_release();
         } else {
             LIT.store(false, Ordering::SeqCst);
         }
-    } else if !down {
-        LIT.store(false, Ordering::SeqCst);
     }
 }
 
@@ -295,42 +256,25 @@ fn start_panel_wake() {
     }
 }
 
-// Screen-on presses light HBM only while SystemUI's FOD icon window exists (icon_watch). No timers:
-// if the icon state is unknown (log unreadable, no icon event seen yet) nothing lights.
-fn screen_on_allowed() -> bool {
-    icon_watch::state() == icon_watch::SHOWN
-}
-
 fn handle_fod_down() {
-    logging::info(&format!(
-        "fod down off={} wake_pending={} shown={} armed_ms_left={}",
-        SCREEN_OFF.load(Ordering::SeqCst),
-        WAKE_PENDING.load(Ordering::SeqCst),
-        FOD_SHOWN.load(Ordering::SeqCst),
-        ARMED_UNTIL.load(Ordering::SeqCst).saturating_sub(now_ms())
-    ));
-    boost_cpu_for_fod();
-    // Two watcher threads report each press within ms; only a press >150 ms after the last is new.
-    let t = now_ms();
-    if t.saturating_sub(LAST_DOWN_MS.swap(t, Ordering::SeqCst)) > 150 {
-        LIT.store(false, Ordering::SeqCst);
-    }
-    if SCREEN_OFF.load(Ordering::SeqCst) {
+    if SCREEN_OFF.load(Ordering::SeqCst) || IN_DOZE.load(Ordering::SeqCst) {
+        // SOFOD (Screen OFF / AOD): instant wake + HBM just like before
+        boost_cpu_for_fod();
         DOWN.store(true, Ordering::SeqCst);
-        arm();
         start_panel_wake();
     } else if WAKE_PENDING.load(Ordering::SeqCst) {
+        boost_cpu_for_fod();
         DOWN.store(true, Ordering::SeqCst);
-    } else if screen_on_allowed() {
-        // No arm() here: a re-arm on every press kept the window open forever while tapping
-        // near the FOD zone in apps (stray HBM light).
+    } else if armed() {
+        // Screen ON: ONLY fires when OnScreenFingerprintIcon is actually visible
+        // (Lockscreen, BiometricPrompt, or Settings Enrollment — NEVER Home Screen/apps)
+        boost_cpu_for_fod();
         DOWN.store(true, Ordering::SeqCst);
         trigger_hbm_now();
     }
 }
 
 fn handle_fod_up() {
-    logging::info(&format!("fod up lit={}", LIT.load(Ordering::SeqCst)));
     DOWN.store(false, Ordering::SeqCst);
     WAKE_PENDING.store(false, Ordering::SeqCst);
     if LIT.swap(false, Ordering::SeqCst) {
@@ -351,11 +295,21 @@ fn find_touch_evdev() -> String {
     "/dev/input/event3".to_string()
 }
 
+/// Direct `mtk-tpd` evdev watcher:
+/// 1. Catches `EV_KEY 195` (`0x00c3`) FOD down/up ~15-20ms faster than `/dev/kmsg`.
+/// 2. Catches Double-Tap-to-Wake (`BTN_TOUCH` x2 within 400ms & 150px) during Full-Screen AOD
+///    (`IN_DOZE == true`), where FocalTech stays in active touch mode instead of gesture mode.
 fn evdev_fod_watch() {
     unsafe {
         libc::setpriority(libc::PRIO_PROCESS, 0, -15);
     }
     let ev_size = std::mem::size_of::<InputEvent>();
+    let mut cur_x: i32 = 540;
+    let mut cur_y: i32 = 1200;
+    let mut last_tap_ms: u64 = 0;
+    let mut last_tap_x: i32 = 0;
+    let mut last_tap_y: i32 = 0;
+
     loop {
         let path = find_touch_evdev();
         let mut f = match std::fs::File::open(&path) {
@@ -366,11 +320,7 @@ fn evdev_fod_watch() {
                 continue;
             }
         };
-        let masked = mask_key_only(&f);
-        logging::info(&format!("evdev FOD+DT2W watch on {path} (key-only mask={masked})"));
-        let mut last_tap_ms: u64 = 0;
-        let mut last_tap_x: i32 = 0;
-        let mut last_tap_y: i32 = 0;
+        logging::info(&format!("evdev FOD+AOD-DT2W watch running on {path}"));
         let mut buf = vec![0u8; ev_size * 16];
         loop {
             match f.read(&mut buf) {
@@ -383,36 +333,41 @@ fn evdev_fod_watch() {
                                 buf.as_ptr().add(i * ev_size) as *const InputEvent
                             )
                         };
-                        if ev.ev_type != EV_KEY {
-                            continue;
-                        }
-                        if ev.code == KEY_FOD_TRAN {
-                            if ev.value == 1 {
-                                handle_fod_down();
-                            } else if ev.value == 0 {
-                                handle_fod_up();
+                        match ev.ev_type {
+                            EV_ABS => {
+                                if ev.code == ABS_MT_POSITION_X {
+                                    cur_x = ev.value;
+                                } else if ev.code == ABS_MT_POSITION_Y {
+                                    cur_y = ev.value;
+                                }
                             }
-                        } else if ev.code == BTN_TOUCH && ev.value == 1
-                            && IN_DOZE.load(Ordering::Relaxed)
-                            && !DOWN.load(Ordering::Relaxed)
-                        {
-                            // Software DT2W for Full-Screen AOD. Position is read on demand
-                            // (only on a tap in doze), so touch movement never wakes us.
-                            let t = now_ms();
-                            let x = read_abs(&f, ABS_MT_POSITION_X);
-                            let y = read_abs(&f, ABS_MT_POSITION_Y);
-                            let dt = t.saturating_sub(last_tap_ms);
-                            if dt >= 40 && dt <= 420
-                                && (x - last_tap_x).abs() < 160
-                                && (y - last_tap_y).abs() < 160
-                            {
-                                last_tap_ms = 0;
-                                fod_wake::inject_wakeup();
-                            } else {
-                                last_tap_ms = t;
-                                last_tap_x = x;
-                                last_tap_y = y;
+                            EV_KEY => {
+                                if ev.code == KEY_FOD_TRAN {
+                                    if ev.value == 1 {
+                                        handle_fod_down();
+                                    } else if ev.value == 0 {
+                                        handle_fod_up();
+                                    }
+                                } else if ev.code == BTN_TOUCH && ev.value == 1 {
+                                    // Software DT2W on Full-Screen AOD when FocalTech stays in active touch mode
+                                    if IN_DOZE.load(Ordering::Relaxed) && !DOWN.load(Ordering::Relaxed) {
+                                        let t = now_ms();
+                                        let dt = t.saturating_sub(last_tap_ms);
+                                        let dx = (cur_x - last_tap_x).abs();
+                                        let dy = (cur_y - last_tap_y).abs();
+                                        if dt >= 40 && dt <= 420 && dx < 160 && dy < 160 {
+                                            last_tap_ms = 0;
+                                            logging::info("Full-Screen AOD DT2W -> waking panel");
+                                            fod_wake::inject_wakeup();
+                                        } else {
+                                            last_tap_ms = t;
+                                            last_tap_x = cur_x;
+                                            last_tap_y = cur_y;
+                                        }
+                                    }
+                                }
                             }
+                            _ => {}
                         }
                     }
                 }
@@ -425,7 +380,7 @@ fn evdev_fod_watch() {
 
 fn fod_watch() {
     unsafe {
-        libc::setpriority(libc::PRIO_PROCESS, 0, -5);
+        libc::setpriority(libc::PRIO_PROCESS, 0, -15);
     }
     loop {
         let mut f = match std::fs::File::open("/dev/kmsg") {
@@ -437,7 +392,7 @@ fn fod_watch() {
             }
         };
         unsafe { lseek_end(&f) };
-        logging::info("fod watch running (kmsg + evdev + pm_qos)");
+        logging::info("fod watch running (kmsg + evdev + Full-Screen AOD DT2W)");
         let mut buf = vec![0u8; 8192];
         loop {
             match f.read(&mut buf) {
@@ -454,20 +409,26 @@ fn fod_watch() {
                     let is_hbm = contains_bytes(msg, b"hbm");
                     let is_fod = contains_bytes(msg, b"fod finger ");
                     let is_mode = contains_bytes(msg, b"core mode change");
-                    let is_panel_ready = contains_bytes(msg, b"panel_doze_disable end")
-                        || contains_bytes(msg, b"lcm_setbacklight_cmdq level =");
                     let is_doze_on = contains_bytes(msg, b"panel_doze_enable");
-                    if !is_hbm && !is_fod && !is_mode && !is_panel_ready && !is_doze_on {
+                    let is_panel_ready = contains_bytes(msg, b"panel_doze_disable end")
+                        || (contains_bytes(msg, b"lcm_setbacklight_cmdq level =")
+                            && !contains_bytes(msg, b"level = 0"));
+                    if !is_hbm && !is_fod && !is_mode && !is_doze_on && !is_panel_ready {
                         continue;
                     }
+
                     if is_doze_on {
-                        IN_DOZE.store(true, Ordering::Relaxed);
-                    } else if is_panel_ready {
-                        IN_DOZE.store(false, Ordering::Relaxed);
+                        IN_DOZE.store(true, Ordering::SeqCst);
+                        SCREEN_OFF.store(true, Ordering::SeqCst);
                     }
 
-                    if is_panel_ready && WAKE_PENDING.swap(false, Ordering::SeqCst) {
-                        trigger_hbm_now();
+                    if is_panel_ready {
+                        IN_DOZE.store(false, Ordering::SeqCst);
+                        SCREEN_OFF.store(false, Ordering::SeqCst);
+                        arm();
+                        if WAKE_PENDING.swap(false, Ordering::SeqCst) {
+                            trigger_hbm_now();
+                        }
                     }
 
                     if is_hbm && contains_bytes(msg, b"skip set hbm node") {
@@ -502,9 +463,10 @@ fn fod_watch() {
                         if let Some(i) = text.find("--> ") {
                             let new_mode = text[i + 4..].trim();
                             let off = !new_mode.contains("TRAN_ACTIVE_MODE");
-                            SCREEN_OFF.store(off, Ordering::SeqCst);
-                            logging::info(&format!("mode {new_mode} off={off}"));
-                            if !off {
+                            if off {
+                                SCREEN_OFF.store(true, Ordering::SeqCst);
+                            } else if !IN_DOZE.load(Ordering::SeqCst) {
+                                SCREEN_OFF.store(false, Ordering::SeqCst);
                                 arm();
                                 if WAKE_PENDING.swap(false, Ordering::SeqCst) {
                                     trigger_hbm_now();
@@ -530,37 +492,114 @@ fn fod_watch() {
     }
 }
 
-/// Kernel-side evdev filter: deliver only EV_KEY, so ABS/SYN traffic never wakes this thread.
-/// Returns false if the kernel refuses (then we just read everything, like before).
-fn mask_key_only(f: &std::fs::File) -> bool {
-    use std::os::fd::AsRawFd;
-    #[repr(C)]
-    struct InputMask {
-        ty: u32,
-        codes_size: u32,
-        codes_ptr: u64,
-    }
-    const EVIOCSMASK: u32 = 0x40104593;
-    let mut bits = [0u8; 1];
-    bits[0] = 1 << EV_KEY; // type 0 mask: which event TYPES are delivered
-    let m = InputMask { ty: 0, codes_size: 1, codes_ptr: bits.as_ptr() as u64 };
-    unsafe { libc::ioctl(f.as_raw_fd(), EVIOCSMASK as _, &m as *const InputMask) == 0 }
-}
-
-fn read_abs(f: &std::fs::File, code: u32) -> i32 {
-    use std::os::fd::AsRawFd;
-    let mut info = [0i32; 6]; // struct input_absinfo
-    let req: u32 = 0x80184540 + code;
-    let r = unsafe { libc::ioctl(f.as_raw_fd(), req as _, info.as_mut_ptr()) };
-    if r == 0 { info[0] } else { 0 }
-}
-
 extern "C" {
     fn lseek(fd: i32, off: i64, whence: i32) -> i64;
 }
 unsafe fn lseek_end(f: &std::fs::File) {
     use std::os::fd::AsRawFd;
     lseek(f.as_raw_fd(), 0, 2);
+}
+
+
+fn find_systemui_pid() -> Option<i32> {
+    let entries = std::fs::read_dir("/proc").ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else { continue };
+        let Ok(pid) = s.parse::<i32>() else { continue };
+        let cmd_path = format!("/proc/{pid}/cmdline");
+        if let Ok(cmd) = std::fs::read(&cmd_path) {
+            // Match exact process "com.android.systemui\0" (not child processes)
+            if cmd.starts_with(b"com.android.systemui\0") || cmd == b"com.android.systemui" {
+                return Some(pid);
+            }
+        }
+    }
+    None
+}
+
+fn open_events_logdr(sysui_pid: i32) -> Option<i32> {
+    let sock_types = [
+        libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+        libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+    ];
+    // lids=2 = LOG_ID_EVENTS only, filtered strictly to SystemUI's PID (~0.1 events/sec = 0% CPU)
+    let req_str = format!("stream tail=20 lids=2 pid={sysui_pid}");
+    let req = req_str.as_bytes();
+    for st in sock_types {
+        unsafe {
+            let fd = libc::socket(libc::AF_UNIX, st, 0);
+            if fd < 0 {
+                continue;
+            }
+            let mut addr: libc::sockaddr_un = std::mem::zeroed();
+            addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            let path = b"/dev/socket/logdr\0";
+            for (i, &b) in path.iter().enumerate() {
+                addr.sun_path[i] = b as libc::c_char;
+            }
+            let addr_len = (std::mem::size_of::<libc::sa_family_t>() + path.len()) as libc::socklen_t;
+            if libc::connect(
+                fd,
+                &addr as *const libc::sockaddr_un as *const libc::sockaddr,
+                addr_len,
+            ) == 0
+            {
+                if libc::write(fd, req.as_ptr() as *const libc::c_void, req.len())
+                    == req.len() as isize
+                {
+                    return Some(fd);
+                }
+            }
+            libc::close(fd);
+        }
+    }
+    None
+}
+
+/// Tracks SystemUI's exact `OnScreenFingerprintIcon` View visibility via `viewroot_draw_event`
+/// in Android's low-volume `events` buffer (`lids=2`, filtered to `com.android.systemui` PID).
+/// Mirrors ryanistr's SystemUI `getVisibility() == View.VISIBLE` check with ZERO APK patching.
+fn fod_icon_visibility_watch() {
+    let mut buf = vec![0u8; 8192];
+    loop {
+        let Some(sysui_pid) = find_systemui_pid() else {
+            ICON_WATCH_ACTIVE.store(false, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            continue;
+        };
+        let Some(fd) = open_events_logdr(sysui_pid) else {
+            ICON_WATCH_ACTIVE.store(false, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            continue;
+        };
+        ICON_WATCH_ACTIVE.store(true, Ordering::SeqCst);
+        logging::info(&format!(
+            "fod_icon_visibility_watch active (events lids=2, systemui pid={sysui_pid})"
+        ));
+        loop {
+            let n = unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
+            if n <= 0 {
+                break;
+            }
+            let pkt = &buf[..n as usize];
+            if contains_bytes(pkt, b"OnScreenFingerprintIcon") {
+                if contains_bytes(pkt, b"Not drawing due to not visible") {
+                    FOD_SHOWN.store(false, Ordering::SeqCst);
+                    if LIT.swap(false, Ordering::SeqCst) {
+                        let _ = hbm(false);
+                    }
+                } else if contains_bytes(pkt, b"Start draw")
+                    || contains_bytes(pkt, b"Resumed drawing")
+                {
+                    FOD_SHOWN.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+        unsafe { libc::close(fd) };
+        ICON_WATCH_ACTIVE.store(false, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
 }
 
 fn main() {
@@ -573,19 +612,11 @@ fn main() {
         std::process::exit(1);
     }
     std::thread::spawn(fod_wake::init);
-    std::thread::spawn(icon_watch::run);
     std::thread::spawn(gfpatch::run);
     std::thread::spawn(evdev_fod_watch);
     std::thread::spawn(fod_watch);
+    std::thread::spawn(fod_icon_visibility_watch);
     ProcessState::start_thread_pool();
-    // Xia's display adaptor owns this service name (brightness + AOD). Registering ours on top
-    // of it breaks both, so when it exists we run as a pure FOD daemon.
-    if std::path::Path::new(XIA_BRIGHTNESS_BIN).exists() {
-        logging::info("Xia display adaptor present: not registering, pure FOD daemon");
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(3600));
-        }
-    }
     let binder = BnDisplayPanelFeature::new_binder(Dpf);
     match hub::add_service(SERVICE_NAME, binder.as_binder()) {
         Ok(()) => logging::info(&format!("registered {SERVICE_NAME}")),

@@ -12,7 +12,6 @@ const EV_SYN: u16 = 0x00;
 const EV_KEY: u16 = 0x01;
 const SYN_REPORT: u16 = 0x00;
 const KEY_WAKEUP: u16 = 143;
-const KEY_FOD: u16 = 195;
 
 const UI_SET_EVBIT: libc::c_int = 0x40045564;
 const UI_SET_KEYBIT: libc::c_int = 0x40045565;
@@ -54,7 +53,6 @@ fn ensure_uinput_device(guard: &mut Option<std::fs::File>) -> bool {
     unsafe {
         libc::ioctl(fd, UI_SET_EVBIT, EV_KEY as libc::c_int);
         libc::ioctl(fd, UI_SET_KEYBIT, KEY_WAKEUP as libc::c_int);
-        libc::ioctl(fd, UI_SET_KEYBIT, KEY_FOD as libc::c_int);
     }
 
     let mut dev = UinputUserDev {
@@ -112,18 +110,6 @@ fn emit_event(f: &mut std::fs::File, ev_type: u16, code: u16, value: i32) {
         )
     };
     let _ = f.write_all(bytes);
-}
-
-/// Synthetic "FOD finger up" (KEY 195) for when the touch driver drops the real one.
-pub fn inject_fod_up() {
-    if let Ok(mut guard) = UINPUT_FD.lock() {
-        if ensure_uinput_device(&mut guard) {
-            if let Some(ref mut f) = *guard {
-                emit_event(f, EV_KEY, KEY_FOD, 0);
-                emit_event(f, EV_SYN, SYN_REPORT, 0);
-            }
-        }
-    }
 }
 
 pub fn inject_wakeup() -> bool {
