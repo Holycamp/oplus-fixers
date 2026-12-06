@@ -108,7 +108,8 @@ fn read_live_gpu_pct() -> u32 {
     }
 
     let raw = read_raw_gpu_pct();
-    st.ring[st.ring_idx] = raw;
+    let idx = st.ring_idx;
+    st.ring[idx] = raw;
     st.ring_idx = (st.ring_idx + 1) % 3;
     if st.ring_len < 3 {
         st.ring_len += 1;
@@ -139,13 +140,9 @@ fn write_urcc_request_data(
     reply.write(desc)?;
     let end_pos = reply.data_position();
     let parcelable_size = (end_pos.saturating_sub(start_pos)) as i32;
-    unsafe {
-        reply.set_data_position(start_pos);
-    }
+    reply.set_data_position(start_pos);
     reply.write(&parcelable_size)?;
-    unsafe {
-        reply.set_data_position(end_pos);
-    }
+    reply.set_data_position(end_pos);
     Ok(())
 }
 
@@ -177,9 +174,7 @@ fn parse_requested_res_ids(data: &mut Parcel) -> Vec<(i32, String)> {
         let res_path: String = data.read().unwrap_or_default();
         out.push((res_id, res_path));
         let next_pos = item_start.saturating_add(item_size as usize);
-        unsafe {
-            data.set_data_position(next_pos);
-        }
+        data.set_data_position(next_pos);
     }
     out
 }

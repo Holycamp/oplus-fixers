@@ -117,7 +117,8 @@ fn live_cpu_loading_string() -> String {
         st.prev_idle = idle;
         st.has_prev = true;
 
-        st.ring[st.ring_idx] = raw_pct;
+        let idx = st.ring_idx;
+        st.ring[idx] = raw_pct;
         st.ring_idx = (st.ring_idx + 1) % 3;
         if st.ring_len < 3 {
             st.ring_len += 1;
