@@ -1,10 +1,10 @@
 //! Clean, zero-CPU-idle Rust AIDL HAL for `vendor.oplus.hardware.urcc.IUrcc/default` (V1).
-//! Implements the exact `IUrcc` versioned-parcelable wire format for `urccResStateRequest` (code 4):
-//!   - Returns `UrccRequestData[]` with live Mali GPU % for `0x0102_0220` (`GPU_BUSY_PERCENTAGE` -> `"<pct>%"`)
-//!     and `0x0102_0240` (`GPU_MEASURE_LOADING` -> `"<pct>"`) with a 500ms TTL cache.
-//!   - `urccInit` (code 1) returns clean `STATUS_OK` (void).
-//!   - Exact frozen `IUrcc` V1 version (`1`) and hash (`cae43655eaf0af39cbb6d273c5e2206eebe33a10`).
-//!   - Zero background polling threads and zero interference with MTK `libPowerHal`.
+//! v3.1:
+//! - Exact `IUrcc` versioned-parcelable wire format for `urccResStateRequest` (code 4):
+//!   returns `UrccRequestData[]` with smoothed 3-sample moving-average Mali GPU % for
+//!   `0x0102_0220` (`GPU_BUSY_PERCENTAGE` -> `"<pct>%"`) and `0x0102_0240` (`GPU_MEASURE_LOADING` -> `"<pct>"`).
+//! - Prevents sudden 0% / spike jitter between frames while keeping 500 ms TTL & zero background threads.
+//! - Exact frozen `IUrcc` V1 version (`1`) and hash (`cae43655eaf0af39cbb6d273c5e2206eebe33a10`).
 
 use rsbinder::{
     hub, Binder, Interface, Parcel, ProcessState, Result as BinderResult, Stability, StatusCode,
@@ -31,7 +31,27 @@ const LAST_USER_TX: TransactionCode = 14;
 const RES_GPU_BUSY_PERCENTAGE: i32 = 0x0102_0220;
 const RES_GPU_MEASURE_LOADING: i32 = 0x0102_0240;
 
-static CACHED_GPU_PCT: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
+struct GpuState {
+    last_sample: Option<Instant>,
+    ring: [u32; 3],
+    ring_len: usize,
+    ring_idx: usize,
+    last_avg: u32,
+}
+
+impl GpuState {
+    const fn new() -> Self {
+        Self {
+            last_sample: None,
+            ring: [0; 3],
+            ring_len: 0,
+            ring_idx: 0,
+            last_avg: 0,
+        }
+    }
+}
+
+static GPU_STATE: Mutex<GpuState> = Mutex::new(GpuState::new());
 
 #[link(name = "log")]
 extern "C" {
@@ -50,64 +70,55 @@ fn log_info(msg: &str) {
     }
 }
 
-fn read_live_gpu_pct() -> u32 {
-    {
-        let guard = CACHED_GPU_PCT.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((ts, pct)) = *guard {
-            if ts.elapsed() < Duration::from_millis(500) {
-                return pct;
-            }
-        }
-    }
-
-    let mut pct: Option<u32> = None;
-
+fn read_raw_gpu_pct() -> u32 {
     // 1. MediaTek GED gpu_utilization: "<active> <3d> <idle>"
     if let Ok(s) = std::fs::read_to_string("/sys/kernel/ged/hal/gpu_utilization") {
         if let Some(first) = s.split_whitespace().next().and_then(|w| w.parse::<u32>().ok()) {
-            pct = Some(first.min(100));
+            return first.min(100);
         }
     }
 
     // 2. Fallback: /sys/module/ged/parameters/gpu_loading
-    if pct.is_none() {
-        if let Ok(s) = std::fs::read_to_string("/sys/module/ged/parameters/gpu_loading") {
-            if let Ok(v) = s.trim().parse::<u32>() {
-                pct = Some(v.min(100));
-            }
+    if let Ok(s) = std::fs::read_to_string("/sys/module/ged/parameters/gpu_loading") {
+        if let Ok(v) = s.trim().parse::<u32>() {
+            return v.min(100);
         }
     }
 
     // 3. Fallback: /proc/mtk_mali/utilization
-    if pct.is_none() {
-        if let Ok(s) = std::fs::read_to_string("/proc/mtk_mali/utilization") {
-            for tok in s.split(|c: char| c.is_whitespace() || c == '=' || c == '%') {
-                if let Ok(v) = tok.parse::<u32>() {
-                    if v <= 100 {
-                        pct = Some(v);
-                        break;
-                    }
+    if let Ok(s) = std::fs::read_to_string("/proc/mtk_mali/utilization") {
+        for tok in s.split(|c: char| c.is_whitespace() || c == '=' || c == '%') {
+            if let Ok(v) = tok.parse::<u32>() {
+                if v <= 100 {
+                    return v;
                 }
             }
         }
     }
 
-    // 4. Fallback: Mali devfreq cur_freq / max_freq
-    let val = pct.unwrap_or_else(|| {
-        let cur = std::fs::read_to_string("/sys/class/devfreq/13000000.mali/cur_freq")
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(350_000_000);
-        let max = std::fs::read_to_string("/sys/class/devfreq/13000000.mali/max_freq")
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(886_000_000)
-            .max(1);
-        ((cur * 100) / max).clamp(1, 99) as u32
-    });
+    0
+}
 
-    *CACHED_GPU_PCT.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), val));
-    val
+fn read_live_gpu_pct() -> u32 {
+    let mut st = GPU_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ts) = st.last_sample {
+        if ts.elapsed() < Duration::from_millis(500) {
+            return st.last_avg;
+        }
+    }
+
+    let raw = read_raw_gpu_pct();
+    st.ring[st.ring_idx] = raw;
+    st.ring_idx = (st.ring_idx + 1) % 3;
+    if st.ring_len < 3 {
+        st.ring_len += 1;
+    }
+
+    let sum: u32 = st.ring[..st.ring_len].iter().sum();
+    let avg = (sum / (st.ring_len as u32)).min(100);
+    st.last_avg = avg;
+    st.last_sample = Some(Instant::now());
+    avg
 }
 
 fn write_urcc_request_data(
@@ -118,10 +129,6 @@ fn write_urcc_request_data(
     res_path: &str,
     desc: &str,
 ) -> BinderResult<()> {
-    // Versioned parcelable framing:
-    //   int32(1) non-null marker
-    //   int32(size) byte length including the 4-byte size field itself
-    //   fields: res_id, event_id, res_value, res_path, desc
     reply.write(&1i32)?;
     let start_pos = reply.data_position();
     reply.write(&0i32)?; // size placeholder
@@ -142,11 +149,8 @@ fn write_urcc_request_data(
     Ok(())
 }
 
-/// Parses requested resource IDs from `UrccRequestParcel.mUrccRequestData`
-/// (with safe fallback to GPU_BUSY_PERCENTAGE if the request list is empty).
 fn parse_requested_res_ids(data: &mut Parcel) -> Vec<(i32, String)> {
     let mut out = Vec::new();
-    // UrccRequestParcel: non-null marker (i32), parcelable_size (i32), type (i32), array_len (i32)
     let marker: i32 = data.read().unwrap_or(0);
     if marker == 0 {
         return out;
@@ -271,7 +275,7 @@ impl rsbinder::Remotable for UrccService {
 }
 
 fn main() {
-    log_info("OplusUrccHal (IUrcc V1 v3.0 + UrccRequestData[] live GPU %) starting");
+    log_info("OplusUrccHal (IUrcc V1 v3.1 smoothed GPU %) starting");
     if let Err(e) = ProcessState::init_default() {
         log_info(&format!("binder init failed: {e:?}"));
         std::process::exit(1);

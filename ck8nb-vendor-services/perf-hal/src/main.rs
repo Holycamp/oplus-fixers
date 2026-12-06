@@ -1,7 +1,9 @@
 //! Clean, zero-CPU-idle Rust AIDL HAL for `vendor.oplus.hardware.performance.IPerformance/default` (V3).
+//! v2.3:
+//! - Fixes `TX_GET_INTERFACE_VERSION` (0x00ff_ffff) & `TX_GET_INTERFACE_HASH` (0x00ff_fffe).
 //! - Implements live `getHICpuLoading` (TX 0x24) returning `"cur_cpuloading:<pct>"` from `/proc/stat`
-//!   so ColorOS 17 CPU Vitalization works natively with ZERO `PhoneManager.apk` patching!
-//! - All other transactions return clean AIDL `STATUS_OK` + 0 without interfering with MTK `libPowerHal`.
+//!   with a 1000 ms window + 3-sample moving average (drops noisy cpufreq-ratio fallback).
+//! - Zero background threads and zero interference with MTK `libPowerHal`.
 
 use rsbinder::{
     hub, Binder, Interface, Parcel, ProcessState, Result as BinderResult, Stability, StatusCode,
@@ -18,13 +20,38 @@ const INTERFACE_VERSION: i32 = 3;
 const INTERFACE_HASH: &str = "notfrozen";
 
 const TX_GET_HI_CPU_LOADING: TransactionCode = 0x24;
-const TX_GET_INTERFACE_VERSION: TransactionCode = 0x00ff_ffff; // FIRST_CALL_TRANSACTION + 16777214
-const TX_GET_INTERFACE_HASH: TransactionCode = 0x00ff_fffe;    // FIRST_CALL_TRANSACTION + 16777213
+const TX_GET_INTERFACE_VERSION: TransactionCode = 0x00ff_ffff;
+const TX_GET_INTERFACE_HASH: TransactionCode = 0x00ff_fffe;
 const TX_INTERFACE: TransactionCode = 0x5f4e_5446; // INTERFACE_TRANSACTION ('_NTF')
 const LAST_USER_TX: TransactionCode = 0x00ff_fff0;
 
-static PREV_CPU_STAT: Mutex<Option<(u64, u64)>> = Mutex::new(None);
-static CACHED_LOADING: Mutex<Option<(Instant, String)>> = Mutex::new(None);
+struct CpuState {
+    prev_total: u64,
+    prev_idle: u64,
+    has_prev: bool,
+    last_sample: Option<Instant>,
+    ring: [u32; 3],
+    ring_len: usize,
+    ring_idx: usize,
+    last_out: String,
+}
+
+impl CpuState {
+    const fn new() -> Self {
+        Self {
+            prev_total: 0,
+            prev_idle: 0,
+            has_prev: false,
+            last_sample: None,
+            ring: [0; 3],
+            ring_len: 0,
+            ring_idx: 0,
+            last_out: String::new(),
+        }
+    }
+}
+
+static CPU_STATE: Mutex<CpuState> = Mutex::new(CpuState::new());
 
 #[link(name = "log")]
 extern "C" {
@@ -57,55 +84,57 @@ fn read_proc_stat_totals() -> Option<(u64, u64)> {
     if vals.len() < 4 {
         return None;
     }
-    let idle = vals[3] + vals.get(4).copied().unwrap_or(0);
+    // idle = idle + iowait
+    let idle = vals[3].saturating_add(vals.get(4).copied().unwrap_or(0));
     let total: u64 = vals.iter().sum();
     Some((total, idle))
 }
 
-fn read_cpufreq_fallback_pct() -> u32 {
-    let cur = std::fs::read_to_string("/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq")
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(500_000);
-    let max = std::fs::read_to_string("/sys/devices/system/cpu/cpufreq/policy0/cpuinfo_max_freq")
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(2_000_000)
-        .max(1);
-    ((cur * 100) / max).clamp(5, 98) as u32
-}
-
 fn live_cpu_loading_string() -> String {
-    {
-        let cache = CACHED_LOADING.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((ts, ref val)) = *cache {
-            if ts.elapsed() < Duration::from_millis(500) {
-                return val.clone();
-            }
+    let mut st = CPU_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ts) = st.last_sample {
+        if ts.elapsed() < Duration::from_millis(1000) && !st.last_out.is_empty() {
+            return st.last_out.clone();
         }
     }
-    let pct = if let Some((total, idle)) = read_proc_stat_totals() {
-        let mut guard = PREV_CPU_STAT.lock().unwrap_or_else(|e| e.into_inner());
-        let res = if let Some((pt, pi)) = *guard {
-            let dt = total.saturating_sub(pt);
-            let di = idle.saturating_sub(pi);
+
+    if let Some((total, idle)) = read_proc_stat_totals() {
+        let raw_pct = if st.has_prev {
+            let dt = total.saturating_sub(st.prev_total);
+            let di = idle.saturating_sub(st.prev_idle);
             if dt > 0 {
                 let busy = dt.saturating_sub(di);
-                ((busy * 100) / dt).clamp(3, 99) as u32
+                ((busy * 100) / dt).min(100) as u32
             } else {
-                read_cpufreq_fallback_pct()
+                st.ring[(st.ring_idx + 2) % 3]
             }
         } else {
-            read_cpufreq_fallback_pct()
+            // First sample: seed baseline without inflated cpufreq ratio
+            5
         };
-        *guard = Some((total, idle));
-        res
+
+        st.prev_total = total;
+        st.prev_idle = idle;
+        st.has_prev = true;
+
+        st.ring[st.ring_idx] = raw_pct;
+        st.ring_idx = (st.ring_idx + 1) % 3;
+        if st.ring_len < 3 {
+            st.ring_len += 1;
+        }
+
+        let sum: u32 = st.ring[..st.ring_len].iter().sum();
+        let avg = (sum / (st.ring_len as u32)).clamp(1, 100);
+        st.last_out = format!("cur_cpuloading:{avg}");
+        st.last_sample = Some(Instant::now());
+        return st.last_out.clone();
+    }
+
+    if st.last_out.is_empty() {
+        "cur_cpuloading:5".to_string()
     } else {
-        read_cpufreq_fallback_pct()
-    };
-    let out = format!("cur_cpuloading:{pct}");
-    *CACHED_LOADING.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), out.clone()));
-    out
+        st.last_out.clone()
+    }
 }
 
 struct PerfService;
@@ -158,10 +187,13 @@ impl rsbinder::Remotable for PerfService {
 }
 
 fn main() {
-    log_info("OplusPerfHal (IPerformance V3 + live CPU Vitalization) starting");
-    let _ = read_proc_stat_totals().map(|s| {
-        *PREV_CPU_STAT.lock().unwrap_or_else(|e| e.into_inner()) = Some(s);
-    });
+    log_info("OplusPerfHal (IPerformance V3 v2.3 smoothed CPU %) starting");
+    if let Some((t, i)) = read_proc_stat_totals() {
+        let mut st = CPU_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        st.prev_total = t;
+        st.prev_idle = i;
+        st.has_prev = true;
+    }
     if let Err(e) = ProcessState::init_default() {
         log_info(&format!("binder init failed: {e:?}"));
         std::process::exit(1);
