@@ -248,11 +248,47 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
+/// Queries the kernel touchscreen driver directly via `EVIOCGKEY(96)` to check whether
+/// `BTN_TOUCH` (330) or `KEY_FOD_TRAN` (195) is physically held down on the glass right now.
+/// Returns `Some(true)` if finger is on glass, `Some(false)` if lifted, `None` if ioctl unavailable.
+fn is_finger_physically_down() -> Option<bool> {
+    const EVIOCGKEY_96: libc::c_int = 0x8060_4518u32 as libc::c_int;
+    let path = find_touch_evdev();
+    let cpath = CString::new(path).ok()?;
+    let mut bits = [0u8; 96];
+    let rc = unsafe {
+        let fd = libc::open(cpath.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+        if fd < 0 {
+            return None;
+        }
+        let r = libc::ioctl(fd, EVIOCGKEY_96 as _, bits.as_mut_ptr());
+        libc::close(fd);
+        r
+    };
+    if rc < 0 {
+        return None;
+    }
+    let btn = (bits[(BTN_TOUCH as usize) / 8] & (1 << ((BTN_TOUCH as usize) % 8))) != 0;
+    let fod = (bits[(KEY_FOD_TRAN as usize) / 8] & (1 << ((KEY_FOD_TRAN as usize) % 8))) != 0;
+    Some(btn || fod)
+}
+
 #[inline]
 fn trigger_hbm_now() {
     if DOWN.load(Ordering::SeqCst) && !LIT.swap(true, Ordering::SeqCst) {
         if hbm(true) {
             announce_hbm_direct();
+            // Safety guard: verify 180ms later that finger wasn't lifted during a wake/reinject race
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(180));
+                if LIT.load(Ordering::SeqCst)
+                    && !SCREEN_OFF.load(Ordering::SeqCst)
+                    && !IN_DOZE.load(Ordering::SeqCst)
+                    && matches!(is_finger_physically_down(), Some(false))
+                {
+                    handle_fod_up();
+                }
+            });
         } else {
             LIT.store(false, Ordering::SeqCst);
         }
@@ -295,16 +331,57 @@ fn force_hbm_after_wake() {
     if !DOWN.load(Ordering::SeqCst) {
         return;
     }
+    // Fast-lift guard (SOFOD-with-icon): if the finger already left the glass before wake finished,
+    // immediately abort and turn HBM off instead of leaving HBM stuck on lockscreen/home screen!
+    if matches!(is_finger_physically_down(), Some(false)) && !SCREEN_OFF.load(Ordering::SeqCst) {
+        handle_fod_up();
+        return;
+    }
     // Always re-apply HBM after panel wake / first backlight write (prevents blink-off)
     LIT.store(false, Ordering::SeqCst);
     trigger_hbm_now();
 
-    // If this wake was a SOFOD press, re-inject one clean FOD down pulse after HBM settles
-    // so Goodix HAL unlocks immediately without needing a second touch on lockscreen.
+    // If this wake was a SOFOD press, re-inject clean FOD pulses after HBM settles
+    // (checking physical finger presence via EVIOCGKEY before every step).
     if SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst) && !SOFOD_REINJECTED.swap(true, Ordering::SeqCst) {
         std::thread::spawn(|| {
+            // Pulse 1 (+28ms): catches AOD / fast wake
             std::thread::sleep(std::time::Duration::from_millis(28));
-            if DOWN.load(Ordering::SeqCst) && SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst) {
+            if !DOWN.load(Ordering::SeqCst) || !SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst) {
+                return;
+            }
+            if matches!(is_finger_physically_down(), Some(false)) {
+                handle_fod_up();
+                return;
+            }
+            if !LIT.load(Ordering::SeqCst) {
+                trigger_hbm_now();
+            }
+            reinject_fod_down_into_tpd();
+            std::thread::sleep(std::time::Duration::from_millis(18));
+            if DOWN.load(Ordering::SeqCst) && LIT.load(Ordering::SeqCst) {
+                send_full_hbm_uevent();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(35));
+            if matches!(is_finger_physically_down(), Some(false)) {
+                handle_fod_up();
+                return;
+            }
+            if DOWN.load(Ordering::SeqCst) && LIT.load(Ordering::SeqCst) {
+                send_full_hbm_uevent();
+            }
+
+            // Pulse 2 (+150ms) & Pulse 3 (+160ms more): catches slow cold No-AOD wakes where
+            // Keyguard/Goodix finishes arming 150-320ms after lcm_setbacklight_cmdq.
+            for delay_ms in [150u64, 160u64] {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                if !DOWN.load(Ordering::SeqCst) || !SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst) {
+                    return;
+                }
+                if matches!(is_finger_physically_down(), Some(false)) {
+                    handle_fod_up();
+                    return;
+                }
                 if !LIT.load(Ordering::SeqCst) {
                     trigger_hbm_now();
                 }
@@ -312,23 +389,6 @@ fn force_hbm_after_wake() {
                 std::thread::sleep(std::time::Duration::from_millis(18));
                 if DOWN.load(Ordering::SeqCst) && LIT.load(Ordering::SeqCst) {
                     send_full_hbm_uevent();
-                }
-                std::thread::sleep(std::time::Duration::from_millis(35));
-                if DOWN.load(Ordering::SeqCst) && LIT.load(Ordering::SeqCst) {
-                    send_full_hbm_uevent();
-                }
-                // Cold No-AOD fallback: if finger is STILL held down after 160ms without unlocking
-                // (e.g. Goodix HAL armed slightly after panel wake), send one more clean FOD pulse.
-                std::thread::sleep(std::time::Duration::from_millis(160));
-                if DOWN.load(Ordering::SeqCst) && SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst) {
-                    if !LIT.load(Ordering::SeqCst) {
-                        trigger_hbm_now();
-                    }
-                    reinject_fod_down_into_tpd();
-                    std::thread::sleep(std::time::Duration::from_millis(18));
-                    if DOWN.load(Ordering::SeqCst) && LIT.load(Ordering::SeqCst) {
-                        send_full_hbm_uevent();
-                    }
                 }
             }
         });
