@@ -278,24 +278,13 @@ fn trigger_hbm_now() {
     if DOWN.load(Ordering::SeqCst) && !LIT.swap(true, Ordering::SeqCst) {
         if hbm(true) {
             announce_hbm_direct();
-            // Safety guard: verify after FocalTech's cold-wake reset window (>320ms from wake)
-            // that finger wasn't fast-lifted during a wake/reinject race (prevents stuck HBM
-            // without falsely aborting cold No-AOD SOFOD during touch-controller reset).
-            std::thread::spawn(|| {
-                for wait_ms in [200u64, 220u64] {
-                    std::thread::sleep(std::time::Duration::from_millis(wait_ms));
-                    if !LIT.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    let since_wake = now_ms().saturating_sub(LAST_WAKE_MS.load(Ordering::SeqCst));
-                    if since_wake >= 320
-                        && !SCREEN_OFF.load(Ordering::SeqCst)
-                        && !IN_DOZE.load(Ordering::SeqCst)
-                        && matches!(is_finger_physically_down(), Some(false))
-                    {
-                        handle_fod_up();
-                        return;
-                    }
+            // Clean 2.5s max-HBM safety timeout (prevents permanently stuck HBM on missed up-event
+            // without ever cutting off Goodix's 300-700ms optical capture like EVIOCGKEY did).
+            let lit_gen = LAST_WAKE_MS.load(Ordering::SeqCst);
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(2500));
+                if LIT.load(Ordering::SeqCst) && LAST_WAKE_MS.load(Ordering::SeqCst) == lit_gen {
+                    handle_fod_up();
                 }
             });
         } else {
@@ -340,17 +329,7 @@ fn force_hbm_after_wake() {
     if !DOWN.load(Ordering::SeqCst) {
         return;
     }
-    // Fast-lift guard: only check EVIOCGKEY after FocalTech's 320ms cold-wake touch reset
-    // (during cold No-AOD wake, FocalTech momentarily zeroes BTN_TOUCH/KEY_FOD_TRAN even
-    // while the finger is still pressed on the glass).
-    let since_wake = now_ms().saturating_sub(LAST_WAKE_MS.load(Ordering::SeqCst));
-    if since_wake >= 320
-        && matches!(is_finger_physically_down(), Some(false))
-        && !SCREEN_OFF.load(Ordering::SeqCst)
-    {
-        handle_fod_up();
-        return;
-    }
+
     // Always re-apply HBM after panel wake / first backlight write (prevents blink-off)
     LIT.store(false, Ordering::SeqCst);
     trigger_hbm_now();
@@ -384,11 +363,7 @@ fn force_hbm_after_wake() {
                 if !DOWN.load(Ordering::SeqCst) || !SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst) {
                     return;
                 }
-                // After Pulse 2 (well past FocalTech's 320ms reset), enforce EVIOCGKEY fast-lift guard
-                if idx >= 1 && matches!(is_finger_physically_down(), Some(false)) {
-                    handle_fod_up();
-                    return;
-                }
+                let _ = idx;
                 if !LIT.load(Ordering::SeqCst) {
                     trigger_hbm_now();
                 }
