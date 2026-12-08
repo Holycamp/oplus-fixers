@@ -278,15 +278,24 @@ fn trigger_hbm_now() {
     if DOWN.load(Ordering::SeqCst) && !LIT.swap(true, Ordering::SeqCst) {
         if hbm(true) {
             announce_hbm_direct();
-            // Safety guard: verify 180ms later that finger wasn't lifted during a wake/reinject race
+            // Safety guard: verify after FocalTech's cold-wake reset window (>320ms from wake)
+            // that finger wasn't fast-lifted during a wake/reinject race (prevents stuck HBM
+            // without falsely aborting cold No-AOD SOFOD during touch-controller reset).
             std::thread::spawn(|| {
-                std::thread::sleep(std::time::Duration::from_millis(180));
-                if LIT.load(Ordering::SeqCst)
-                    && !SCREEN_OFF.load(Ordering::SeqCst)
-                    && !IN_DOZE.load(Ordering::SeqCst)
-                    && matches!(is_finger_physically_down(), Some(false))
-                {
-                    handle_fod_up();
+                for wait_ms in [200u64, 220u64] {
+                    std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+                    if !LIT.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let since_wake = now_ms().saturating_sub(LAST_WAKE_MS.load(Ordering::SeqCst));
+                    if since_wake >= 320
+                        && !SCREEN_OFF.load(Ordering::SeqCst)
+                        && !IN_DOZE.load(Ordering::SeqCst)
+                        && matches!(is_finger_physically_down(), Some(false))
+                    {
+                        handle_fod_up();
+                        return;
+                    }
                 }
             });
         } else {
@@ -331,9 +340,14 @@ fn force_hbm_after_wake() {
     if !DOWN.load(Ordering::SeqCst) {
         return;
     }
-    // Fast-lift guard (SOFOD-with-icon): if the finger already left the glass before wake finished,
-    // immediately abort and turn HBM off instead of leaving HBM stuck on lockscreen/home screen!
-    if matches!(is_finger_physically_down(), Some(false)) && !SCREEN_OFF.load(Ordering::SeqCst) {
+    // Fast-lift guard: only check EVIOCGKEY after FocalTech's 320ms cold-wake touch reset
+    // (during cold No-AOD wake, FocalTech momentarily zeroes BTN_TOUCH/KEY_FOD_TRAN even
+    // while the finger is still pressed on the glass).
+    let since_wake = now_ms().saturating_sub(LAST_WAKE_MS.load(Ordering::SeqCst));
+    if since_wake >= 320
+        && matches!(is_finger_physically_down(), Some(false))
+        && !SCREEN_OFF.load(Ordering::SeqCst)
+    {
         handle_fod_up();
         return;
     }
@@ -341,17 +355,13 @@ fn force_hbm_after_wake() {
     LIT.store(false, Ordering::SeqCst);
     trigger_hbm_now();
 
-    // If this wake was a SOFOD press, re-inject clean FOD pulses after HBM settles
-    // (checking physical finger presence via EVIOCGKEY before every step).
+    // If this wake was a SOFOD press, re-inject clean FOD pulses after HBM settles so Goodix
+    // always gets a crisp optical frame once Keyguard + panel finish waking.
     if SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst) && !SOFOD_REINJECTED.swap(true, Ordering::SeqCst) {
         std::thread::spawn(|| {
-            // Pulse 1 (+28ms): catches AOD / fast wake
-            std::thread::sleep(std::time::Duration::from_millis(28));
+            // Pulse 1 (+35ms): catches AOD / warm wake
+            std::thread::sleep(std::time::Duration::from_millis(35));
             if !DOWN.load(Ordering::SeqCst) || !SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst) {
-                return;
-            }
-            if matches!(is_finger_physically_down(), Some(false)) {
-                handle_fod_up();
                 return;
             }
             if !LIT.load(Ordering::SeqCst) {
@@ -363,22 +373,19 @@ fn force_hbm_after_wake() {
                 send_full_hbm_uevent();
             }
             std::thread::sleep(std::time::Duration::from_millis(35));
-            if matches!(is_finger_physically_down(), Some(false)) {
-                handle_fod_up();
-                return;
-            }
             if DOWN.load(Ordering::SeqCst) && LIT.load(Ordering::SeqCst) {
                 send_full_hbm_uevent();
             }
 
-            // Pulse 2 (+150ms) & Pulse 3 (+160ms more): catches slow cold No-AOD wakes where
-            // Keyguard/Goodix finishes arming 150-320ms after lcm_setbacklight_cmdq.
-            for delay_ms in [150u64, 160u64] {
-                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            // Pulse 2 (+140ms) & Pulse 3 (+160ms more): catches slow cold No-AOD wakes where
+            // Keyguard/Goodix finishes arming 150-350ms after lcm_setbacklight_cmdq.
+            for (idx, delay_ms) in [140u64, 160u64].iter().enumerate() {
+                std::thread::sleep(std::time::Duration::from_millis(*delay_ms));
                 if !DOWN.load(Ordering::SeqCst) || !SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst) {
                     return;
                 }
-                if matches!(is_finger_physically_down(), Some(false)) {
+                // After Pulse 2 (well past FocalTech's 320ms reset), enforce EVIOCGKEY fast-lift guard
+                if idx >= 1 && matches!(is_finger_physically_down(), Some(false)) {
                     handle_fod_up();
                     return;
                 }
