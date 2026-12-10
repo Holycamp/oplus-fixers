@@ -4,8 +4,11 @@
 use crate::bindings::IMixLut3D;
 use crate::logging;
 use rsbinder::{BinderResult, Interface, StatusCode};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const SERVICE_NAME: &str = "vendor.oplus.hardware.display.MixLut3D.IMixLut3D/default";
+
+static LOGGED_GET_LUT: AtomicBool = AtomicBool::new(false);
 
 pub struct MixLut3D;
 
@@ -34,9 +37,11 @@ impl IMixLut3D for MixLut3D {
     }
 
     fn getDisplayLut(&self, display_id: i32) -> BinderResult<i32> {
-        logging::info(&format!(
-            "mixlut: getDisplayLut(display_id={display_id}) -> unsupported"
-        ));
+        if !LOGGED_GET_LUT.swap(true, Ordering::Relaxed) {
+            logging::info(&format!(
+                "mixlut: getDisplayLut(display_id={display_id}) -> unsupported (further calls silenced)"
+            ));
+        }
         Err(StatusCode::UnknownTransaction.into())
     }
 }

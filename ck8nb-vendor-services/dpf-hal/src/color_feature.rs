@@ -286,3 +286,211 @@ fn apply_color_tune_async(type_int: i32, values: &[i32], seq: u64) {
 
     execute_surfaceflinger_transform(true, Some(&final_matrix));
 }
+
+// ---- ColorOS 17 Game Filters 2.0 (OPlusRefreshRateService setGameFilter bridge) ----
+
+fn preset_matrix_for_mode(mode: i32) -> Option<(&'static str, Option<[f32; 16]>, i32)> {
+    match mode {
+        0 => Some(("default (off)", None, 0)),
+        100 => Some(("color_enhancement_off", None, 0)),
+        // 1: Tactical Enhancement (FPS Vision) - high clarity, shadow lift, crisp contrast
+        1 => Some((
+            "tactical_enhancement",
+            Some(calculate_matrix_from_params(&[0, 1, -4, 14, 5, 16, 70])),
+            70,
+        )),
+        // 2: Arena Vision (fenghuo_huijuan / MOBA) - punchy vivid colors
+        2 => Some((
+            "arena_vision",
+            Some(calculate_matrix_from_params(&[0, 1, 0, 26, 4, 8, 50])),
+            50,
+        )),
+        // 3: Fantasy Vision - rich vibrant saturation pop
+        3 => Some((
+            "fantasy_vision",
+            Some(calculate_matrix_from_params(&[0, 1, -6, 36, 5, 6, 40])),
+            40,
+        )),
+        // 4: Dreamland / Beauty Lens - soft warm glow
+        4 => Some((
+            "dreamland_roaming",
+            Some(calculate_matrix_from_params(&[0, 1, 10, 14, -2, 12, 0])),
+            0,
+        )),
+        // 5: Ultra HD - sharp contrast & clarity
+        5 => Some((
+            "ultra_hd",
+            Some(calculate_matrix_from_params(&[0, 1, 0, 12, 6, 6, 85])),
+            85,
+        )),
+        // 6: Bright - exposure & shadow boost
+        6 => Some((
+            "bright",
+            Some(calculate_matrix_from_params(&[0, 1, 0, 8, -1, 34, 20])),
+            20,
+        )),
+        // 7: Film - warm cinematic tone + deeper shadows
+        7 => Some((
+            "film",
+            Some(calculate_matrix_from_params(&[0, 1, 12, -12, 7, -6, 15])),
+            15,
+        )),
+        // 8: Reverse Color (exact RGB inversion)
+        8 => Some((
+            "reverse_color",
+            Some([
+                -1.0, 0.0, 0.0, 0.0,
+                 0.0, -1.0, 0.0, 0.0,
+                 0.0, 0.0, -1.0, 0.0,
+                 1.0, 1.0, 1.0, 1.0,
+            ]),
+            0,
+        )),
+        // 9: Night Vision (green phosphor luminance + dark lift)
+        9 => Some((
+            "night_vision",
+            Some([
+                0.10, 0.38, 0.05, 0.0,
+                0.25, 1.18, 0.15, 0.0,
+                0.05, 0.24, 0.10, 0.0,
+                0.00, 0.07, 0.00, 1.0,
+            ]),
+            40,
+        )),
+        // 101: Color Enhancement ON
+        101 => Some((
+            "color_enhancement_on",
+            Some(calculate_matrix_from_params(&[0, 1, 0, 24, 4, 6, 50])),
+            50,
+        )),
+        _ => None,
+    }
+}
+
+fn apply_game_filter_mode(mode: i32) {
+    let Some((name, matrix, sharp)) = preset_matrix_for_mode(mode) else {
+        logging::info(&format!("gf2: unknown gameFilterMode={mode}, ignoring"));
+        return;
+    };
+    let seq = SEQUENCE.fetch_add(1, Ordering::SeqCst) + 1;
+    std::thread::spawn(move || {
+        // Brief 15ms coalesce so back-to-back 100->6 transitions only invoke SurfaceFlinger once
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        if seq < SEQUENCE.load(Ordering::SeqCst) {
+            return;
+        }
+        logging::info(&format!("gf2: applying mode={mode} ({name})"));
+        match matrix {
+            Some(m) => {
+                apply_sharpness(sharp);
+                execute_surfaceflinger_transform(true, Some(&m));
+            }
+            None => {
+                execute_surfaceflinger_transform(false, None);
+                apply_sharpness(0);
+            }
+        }
+    });
+}
+
+fn find_system_server_pid() -> Option<i32> {
+    let entries = fs::read_dir("/proc").ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Ok(pid) = name.to_string_lossy().parse::<i32>() else {
+            continue;
+        };
+        let cmdline_path = format!("/proc/{pid}/cmdline");
+        if let Ok(bytes) = fs::read(&cmdline_path) {
+            let cmd = bytes.split(|&b| b == 0).next().unwrap_or(&[]);
+            if cmd == b"system_server" {
+                return Some(pid);
+            }
+        }
+    }
+    None
+}
+
+fn open_main_logdr_for_pid(pid: i32) -> Option<i32> {
+    let sock_types = [
+        libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+        libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+    ];
+    // lids=0 = LOG_ID_MAIN, filtered strictly to system_server PID
+    let req_str = format!("stream tail=1 lids=0 pid={pid}");
+    let req = req_str.as_bytes();
+    for st in sock_types {
+        unsafe {
+            let fd = libc::socket(libc::AF_UNIX, st, 0);
+            if fd < 0 {
+                continue;
+            }
+            let mut addr: libc::sockaddr_un = std::mem::zeroed();
+            addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            let path = b"/dev/socket/logdr\0";
+            for (i, &b) in path.iter().enumerate() {
+                addr.sun_path[i] = b as libc::c_char;
+            }
+            let addr_len =
+                (std::mem::size_of::<libc::sa_family_t>() + path.len()) as libc::socklen_t;
+            if libc::connect(
+                fd,
+                &addr as *const libc::sockaddr_un as *const libc::sockaddr,
+                addr_len,
+            ) == 0
+                && libc::write(fd, req.as_ptr() as *const libc::c_void, req.len())
+                    == req.len() as isize
+            {
+                return Some(fd);
+            }
+            libc::close(fd);
+        }
+    }
+    None
+}
+
+fn parse_game_filter_mode(pkt: &[u8]) -> Option<i32> {
+    const NEEDLE: &[u8] = b"setGameFilter gameFilterMode: ";
+    let pos = pkt.windows(NEEDLE.len()).position(|w| w == NEEDLE)?;
+    let rest = &pkt[pos + NEEDLE.len()..];
+    let mut end = 0usize;
+    if end < rest.len() && rest[end] == b'-' {
+        end += 1;
+    }
+    while end < rest.len() && rest[end].is_ascii_digit() {
+        end += 1;
+    }
+    if end == 0 {
+        return None;
+    }
+    std::str::from_utf8(&rest[..end]).ok()?.parse::<i32>().ok()
+}
+
+pub fn start_game_filter_watch() {
+    let mut buf = vec![0u8; 8192];
+    loop {
+        let Some(ss_pid) = find_system_server_pid() else {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            continue;
+        };
+        let Some(fd) = open_main_logdr_for_pid(ss_pid) else {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            continue;
+        };
+        logging::info(&format!(
+            "gf2: game_filter_watch active (main lids=0, system_server pid={ss_pid})"
+        ));
+        loop {
+            let n = unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
+            if n <= 0 {
+                break;
+            }
+            let pkt = &buf[..n as usize];
+            if let Some(mode) = parse_game_filter_mode(pkt) {
+                apply_game_filter_mode(mode);
+            }
+        }
+        unsafe { libc::close(fd) };
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+}

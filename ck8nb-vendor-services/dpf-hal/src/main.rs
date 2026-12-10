@@ -794,6 +794,7 @@ fn main() {
     std::thread::spawn(evdev_fod_watch);
     std::thread::spawn(fod_watch);
     std::thread::spawn(fod_icon_visibility_watch);
+    std::thread::spawn(color_feature::start_game_filter_watch);
     ProcessState::start_thread_pool();
     let mixlut_binder = BnMixLut3D::new_binder(mix_lut3d::MixLut3D);
     match hub::add_service(mix_lut3d::SERVICE_NAME, mixlut_binder.as_binder()) {
