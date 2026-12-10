@@ -69,13 +69,22 @@ fn execute_surfaceflinger_transform(enable: bool, matrix: Option<&[f32; 16]>) {
         logging::info("dcf: applying SurfaceFlinger color transform (1015 i32 1)");
     }
 
-    let status = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    if let Err(e) = status {
-        logging::error(&format!("dcf: SurfaceFlinger 1015 failed: {e}"));
+    match cmd.stdin(Stdio::null()).output() {
+        Ok(out) => {
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr);
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                logging::error(&format!(
+                    "dcf: SurfaceFlinger 1015 exit={} stderr={} stdout={}",
+                    out.status,
+                    err.trim(),
+                    stdout.trim()
+                ));
+            }
+        }
+        Err(e) => {
+            logging::error(&format!("dcf: SurfaceFlinger 1015 exec failed: {e}"));
+        }
     }
 }
 
@@ -411,13 +420,13 @@ fn find_system_server_pid() -> Option<i32> {
     None
 }
 
-fn open_main_logdr_for_pid(pid: i32) -> Option<i32> {
+fn open_system_logdr_for_pid(pid: i32) -> Option<i32> {
     let sock_types = [
         libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
         libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
     ];
-    // lids=0 = LOG_ID_MAIN, filtered strictly to system_server PID
-    let req_str = format!("stream tail=1 lids=0 pid={pid}");
+    // lids=3 = LOG_ID_SYSTEM (where system_server's Slog / OPlusRefreshRateService logs), filtered to system_server PID
+    let req_str = format!("stream tail=1 lids=3 pid={pid}");
     let req = req_str.as_bytes();
     for st in sock_types {
         unsafe {
@@ -473,12 +482,12 @@ pub fn start_game_filter_watch() {
             std::thread::sleep(std::time::Duration::from_secs(2));
             continue;
         };
-        let Some(fd) = open_main_logdr_for_pid(ss_pid) else {
+        let Some(fd) = open_system_logdr_for_pid(ss_pid) else {
             std::thread::sleep(std::time::Duration::from_secs(5));
             continue;
         };
         logging::info(&format!(
-            "gf2: game_filter_watch active (main lids=0, system_server pid={ss_pid})"
+            "gf2: game_filter_watch active (system lids=3, system_server pid={ss_pid})"
         ));
         loop {
             let n = unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
