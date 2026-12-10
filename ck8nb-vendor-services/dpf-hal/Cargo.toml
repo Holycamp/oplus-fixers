@@ -1,9 +1,9 @@
 [package]
 name = "dpf-hal"
-version = "0.9.33"
+version = "0.9.34"
 edition = "2021"
 license = "Apache-2.0"
-description = "vendor.oplus.hardware.displaypanelfeature + displaycolorfeature (Game Filters) AIDL HAL for CK8nB"
+description = "vendor.oplus.hardware.displaypanelfeature + displaycolorfeature + MixLut3D AIDL HAL for CK8nB"
 
 [[bin]]
 name = "dpf-hal-service"

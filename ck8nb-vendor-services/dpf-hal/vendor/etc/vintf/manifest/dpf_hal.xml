@@ -9,4 +9,9 @@
         <version>1</version>
         <fqname>IDisplayColorFeature/default</fqname>
     </hal>
+    <hal format="aidl">
+        <name>vendor.oplus.hardware.display.MixLut3D</name>
+        <version>2</version>
+        <fqname>IMixLut3D/default</fqname>
+    </hal>
 </manifest>

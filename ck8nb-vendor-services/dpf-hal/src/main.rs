@@ -12,9 +12,10 @@ mod color_feature;
 mod fod_wake;
 mod gfpatch;
 mod logging;
+mod mix_lut3d;
 
 use rsbinder::{hub, BinderResult, Interface, ProcessState, StatusCode};
-use bindings::{BnDisplayColorFeature, BnDisplayPanelFeature, IDisplayPanelFeature};
+use bindings::{BnDisplayColorFeature, BnDisplayPanelFeature, BnMixLut3D, IDisplayPanelFeature};
 use std::ffi::CString;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
@@ -794,6 +795,13 @@ fn main() {
     std::thread::spawn(fod_watch);
     std::thread::spawn(fod_icon_visibility_watch);
     ProcessState::start_thread_pool();
+    let mixlut_binder = BnMixLut3D::new_binder(mix_lut3d::MixLut3D);
+    match hub::add_service(mix_lut3d::SERVICE_NAME, mixlut_binder.as_binder()) {
+        Ok(()) => logging::info(&format!("registered {}", mix_lut3d::SERVICE_NAME)),
+        Err(e) => logging::error(&format!(
+            "mixlut register failed: {e:?}; continuing DPF/FOD daemon"
+        )),
+    }
     let dcf_binder = BnDisplayColorFeature::new_binder(color_feature::Dcf);
     match hub::add_service(color_feature::SERVICE_NAME, dcf_binder.as_binder()) {
         Ok(()) => logging::info(&format!("registered {}", color_feature::SERVICE_NAME)),
