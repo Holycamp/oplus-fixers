@@ -14,6 +14,7 @@ pub const SERVICE_NAME: &str =
     "vendor.oplus.hardware.displaycolorfeature.IDisplayColorFeature/default";
 
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static LAST_GF_MODE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 static TRANSFORM_LOCK: Mutex<()> = Mutex::new(());
 
 pub struct Dcf;
@@ -134,8 +135,8 @@ fn calculate_matrix_from_params(values: &[i32]) -> [f32; 16] {
 
     apply_sharpness(p4);
 
-    // 1. Saturation factor S: 0 -> 1.0, range [0.3 .. 1.7], clamped [0.0 .. 3.0]
-    let s = (1.0f32 + (p1 as f32 / 50.0) * 0.7).clamp(0.0, 3.0);
+    // 1. Saturation factor S: 0 -> 1.0, toned down so presets stay natural
+    let s = (1.0f32 + (p1 as f32 / 50.0) * 0.45).clamp(0.0, 2.2);
 
     // Rec.709 luminance weights
     const RW: f32 = 0.2126;
@@ -154,58 +155,34 @@ fn calculate_matrix_from_params(values: &[i32]) -> [f32; 16] {
     let s21 = (1.0 - s) * GW;
     let s22 = (1.0 - s) * BW + s;
 
-    // 2. Tone (Hue rotation): p0 in [-100 .. +100] -> +/- 45 deg (+/- pi/4)
-    let theta = (p0 as f32 / 100.0) * (std::f32::consts::PI / 4.0);
-    let cos_t = theta.cos();
-    let sin_t = theta.sin();
+    // 2. Tone (Color temperature warm/cool): p0 in [-100 .. +100]
+    let t = (p0 as f32 / 100.0).clamp(-1.0, 1.0);
+    let r_gain = (1.0 + t * 0.12).clamp(0.75, 1.25);
+    let g_gain = (1.0 + t * 0.02).clamp(0.90, 1.10);
+    let b_gain = (1.0 - t * 0.14).clamp(0.75, 1.25);
 
-    let h00 = RW + cos_t * (1.0 - RW) - sin_t * RW;
-    let h01 = GW - cos_t * GW - sin_t * GW;
-    let h02 = BW - cos_t * BW + sin_t * (1.0 - BW);
+    // 3. Contrast factor C (gentle)
+    let c = (1.0f32 + (p2 as f32 / 12.0) * 0.22).clamp(0.5, 1.6);
 
-    let h10 = RW - cos_t * RW + sin_t * 0.143;
-    let h11 = GW + cos_t * (1.0 - GW) + sin_t * 0.140;
-    let h12 = BW - cos_t * BW - sin_t * 0.283;
-
-    let h20 = RW - cos_t * RW - sin_t * (1.0 - RW);
-    let h21 = GW - cos_t * GW + sin_t * GW;
-    let h22 = BW + cos_t * (1.0 - BW) + sin_t * BW;
-
-    // M_color = M_sat * M_hue
-    let c00 = s00 * h00 + s01 * h10 + s02 * h20;
-    let c01 = s00 * h01 + s01 * h11 + s02 * h21;
-    let c02 = s00 * h02 + s01 * h12 + s02 * h22;
-
-    let c10 = s10 * h00 + s11 * h10 + s12 * h20;
-    let c11 = s10 * h01 + s11 * h11 + s12 * h21;
-    let c12 = s10 * h02 + s11 * h12 + s12 * h22;
-
-    let c20 = s20 * h00 + s21 * h10 + s22 * h20;
-    let c21 = s20 * h01 + s21 * h11 + s22 * h21;
-    let c22 = s20 * h02 + s21 * h12 + s22 * h22;
-
-    // 3. Contrast factor C
-    let c = (1.0f32 + (p2 as f32 / 12.0) * 0.35).clamp(0.1, 2.5);
-
-    // 4. Brightness factor B_scale
-    let b_scale = (1.0f32 + (p3 as f32 / 100.0) * 0.4).clamp(0.2, 2.5);
+    // 4. Brightness factor B_scale (gentle)
+    let b_scale = (1.0f32 + (p3 as f32 / 100.0) * 0.30).clamp(0.6, 1.5);
 
     let scale = c * b_scale;
     let offset = 0.5 * (1.0 - c) * b_scale;
 
     // SurfaceFlinger column-major mat4
     [
-        c00 * scale,
-        c10 * scale,
-        c20 * scale,
+        s00 * r_gain * scale,
+        s10 * g_gain * scale,
+        s20 * b_gain * scale,
         0.0,
-        c01 * scale,
-        c11 * scale,
-        c21 * scale,
+        s01 * r_gain * scale,
+        s11 * g_gain * scale,
+        s21 * b_gain * scale,
         0.0,
-        c02 * scale,
-        c12 * scale,
-        c22 * scale,
+        s02 * r_gain * scale,
+        s12 * g_gain * scale,
+        s22 * b_gain * scale,
         0.0,
         offset,
         offset,
@@ -300,53 +277,61 @@ fn apply_color_tune_async(type_int: i32, values: &[i32], seq: u64) {
 
 fn preset_matrix_for_mode(mode: i32) -> Option<(&'static str, Option<[f32; 16]>, i32)> {
     match mode {
-        0 => Some(("default (off)", None, 0)),
+        0 => Some(("original (off)", None, 0)),
         100 => Some(("color_enhancement_off", None, 0)),
-        // 1: Tactical Enhancement (FPS Vision) - high clarity, shadow lift, crisp contrast
-        1 => Some((
-            "tactical_enhancement",
-            Some(calculate_matrix_from_params(&[0, 1, -4, 14, 5, 16, 70])),
-            70,
-        )),
-        // 2: Arena Vision (fenghuo_huijuan / MOBA) - punchy vivid colors
-        2 => Some((
-            "arena_vision",
-            Some(calculate_matrix_from_params(&[0, 1, 0, 26, 4, 8, 50])),
-            50,
-        )),
-        // 3: Fantasy Vision - rich vibrant saturation pop
-        3 => Some((
-            "fantasy_vision",
-            Some(calculate_matrix_from_params(&[0, 1, -6, 36, 5, 6, 40])),
+        // 101: Color Enhancement ON (clean everyday vibrancy)
+        101 => Some((
+            "color_enhancement_on",
+            Some(calculate_matrix_from_params(&[0, 1, 0, 16, 2, 4, 40])),
             40,
         )),
-        // 4: Dreamland / Beauty Lens - soft warm glow
-        4 => Some((
-            "dreamland_roaming",
-            Some(calculate_matrix_from_params(&[0, 1, 10, 14, -2, 12, 0])),
+        // Verified ColorOS 17 Game Filters 2.0 carousel order:
+        // 3=FPS vision, 2=Arena vision, 9=Fantasy vision, 1=Beauty lens,
+        // 4=Ultra HD, 6=Vivid, 7=Film Grain (B&W), 5=Invert, 8=Night Vision
+        3 => Some((
+            "fps_vision",
+            Some(calculate_matrix_from_params(&[0, 1, -10, 10, 3, 14, 65])),
+            65,
+        )),
+        2 => Some((
+            "arena_vision",
+            Some(calculate_matrix_from_params(&[0, 1, 0, 18, 3, 6, 45])),
+            45,
+        )),
+        9 => Some((
+            "fantasy_vision",
+            Some(calculate_matrix_from_params(&[0, 1, 12, 26, 3, 6, 35])),
+            35,
+        )),
+        1 => Some((
+            "beauty_lens",
+            Some(calculate_matrix_from_params(&[0, 1, 20, 8, -1, 10, 0])),
             0,
         )),
-        // 5: Ultra HD - sharp contrast & clarity
-        5 => Some((
+        4 => Some((
             "ultra_hd",
-            Some(calculate_matrix_from_params(&[0, 1, 0, 12, 6, 6, 85])),
-            85,
+            Some(calculate_matrix_from_params(&[0, 1, 0, 10, 4, 4, 80])),
+            80,
         )),
-        // 6: Bright - exposure & shadow boost
         6 => Some((
-            "bright",
-            Some(calculate_matrix_from_params(&[0, 1, 0, 8, -1, 34, 20])),
-            20,
+            "vivid",
+            Some(calculate_matrix_from_params(&[0, 1, 0, 28, 3, 8, 30])),
+            30,
         )),
-        // 7: Film - warm cinematic tone + deeper shadows
+        // 7: Film Grain (monochrome B&W with subtle contrast)
         7 => Some((
-            "film",
-            Some(calculate_matrix_from_params(&[0, 1, 12, -12, 7, -6, 15])),
-            15,
+            "film_grain",
+            Some([
+                0.238, 0.238, 0.238, 0.0,
+                0.801, 0.801, 0.801, 0.0,
+                0.081, 0.081, 0.081, 0.0,
+                -0.04, -0.04, -0.04, 1.0,
+            ]),
+            25,
         )),
-        // 8: Reverse Color (exact RGB inversion)
-        8 => Some((
-            "reverse_color",
+        // 5: Invert (exact RGB inversion)
+        5 => Some((
+            "invert",
             Some([
                 -1.0, 0.0, 0.0, 0.0,
                  0.0, -1.0, 0.0, 0.0,
@@ -355,22 +340,16 @@ fn preset_matrix_for_mode(mode: i32) -> Option<(&'static str, Option<[f32; 16]>,
             ]),
             0,
         )),
-        // 9: Night Vision (green phosphor luminance + dark lift)
-        9 => Some((
+        // 8: Night Vision (green phosphor luminance + dark lift)
+        8 => Some((
             "night_vision",
             Some([
-                0.10, 0.38, 0.05, 0.0,
-                0.25, 1.18, 0.15, 0.0,
-                0.05, 0.24, 0.10, 0.0,
-                0.00, 0.07, 0.00, 1.0,
+                0.10, 0.35, 0.05, 0.0,
+                0.22, 1.15, 0.14, 0.0,
+                0.05, 0.22, 0.10, 0.0,
+                0.00, 0.05, 0.00, 1.0,
             ]),
             40,
-        )),
-        // 101: Color Enhancement ON
-        101 => Some((
-            "color_enhancement_on",
-            Some(calculate_matrix_from_params(&[0, 1, 0, 24, 4, 6, 50])),
-            50,
         )),
         _ => None,
     }
@@ -381,10 +360,13 @@ fn apply_game_filter_mode(mode: i32) {
         logging::info(&format!("gf2: unknown gameFilterMode={mode}, ignoring"));
         return;
     };
+    if LAST_GF_MODE.swap(mode, Ordering::SeqCst) == mode {
+        return;
+    }
     let seq = SEQUENCE.fetch_add(1, Ordering::SeqCst) + 1;
     std::thread::spawn(move || {
-        // Brief 15ms coalesce so back-to-back 100->6 transitions only invoke SurfaceFlinger once
-        std::thread::sleep(std::time::Duration::from_millis(15));
+        // 35ms coalesce so rapid taps or back-to-back 100->0 transitions settle cleanly
+        std::thread::sleep(std::time::Duration::from_millis(35));
         if seq < SEQUENCE.load(Ordering::SeqCst) {
             return;
         }
