@@ -1,21 +1,19 @@
-// Generates the IOplusTouch V2 bindings (AIDL from LineageOS android_hardware_oplus, Apache-2.0)
+// Generates IDisplayPanelFeature V1 and IDisplayColorFeature V1 AIDL bindings
 // and injects the reserved getInterfaceVersion/getInterfaceHash transaction arms.
 use std::{env, path::PathBuf};
 
-fn main() {
-    let aidl_dir = PathBuf::from("aidl");
-    let base = aidl_dir.join("vendor/oplus/hardware/displaypanelfeature");
-    let files = ["IDisplayPanelFeature"];
-    let out_file = PathBuf::from(env::var("OUT_DIR").unwrap()).join("bindings.rs");
+fn generate_one(aidl_dir: &PathBuf, rel_path: &str, out_name: &str, hash_const: &str) {
+    let p = aidl_dir.join(rel_path);
+    println!("cargo:rerun-if-changed={}", p.display());
+    assert!(p.exists(), "missing AIDL: {}", p.display());
 
-    let mut b = rsbinder_aidl::Builder::new();
-    for f in files {
-        let p = base.join(format!("{f}.aidl"));
-        println!("cargo:rerun-if-changed={}", p.display());
-        assert!(p.exists(), "missing AIDL: {}", p.display());
-        b = b.source(p);
-    }
-    b.include_dir(&aidl_dir).output(&out_file).generate().expect("aidl codegen failed");
+    let out_file = PathBuf::from(env::var("OUT_DIR").unwrap()).join(out_name);
+    rsbinder_aidl::Builder::new()
+        .source(p)
+        .include_dir(aidl_dir)
+        .output(&out_file)
+        .generate()
+        .expect("aidl codegen failed");
 
     let content = std::fs::read_to_string(&out_file).unwrap();
     let needle = "_ => ::core::result::Result::Err(rsbinder::StatusCode::UnknownTransaction),";
@@ -27,19 +25,36 @@ fn main() {
             patched.push_str(&format!(
                 "{i}crate::bindings::GET_INTERFACE_HASH_TRANSACTION => {{\n\
                  {i}    _reply.write(&rsbinder::Status::from(rsbinder::StatusCode::Ok))?;\n\
-                 {i}    _reply.write(&crate::bindings::INTERFACE_HASH.to_string())?;\n\
+                 {i}    _reply.write(&crate::bindings::{hash_const}.to_string())?;\n\
                  {i}    Ok(())\n{i}}}\n\
                  {i}crate::bindings::GET_INTERFACE_VERSION_TRANSACTION => {{\n\
                  {i}    _reply.write(&rsbinder::Status::from(rsbinder::StatusCode::Ok))?;\n\
                  {i}    _reply.write(&crate::bindings::INTERFACE_VERSION)?;\n\
-                 {i}    Ok(())\n{i}}}\n{i}{needle}\n"));
+                 {i}    Ok(())\n{i}}}\n{i}{needle}\n"
+            ));
             n += 1;
         } else {
             patched.push_str(line);
             patched.push('\n');
         }
     }
-    assert!(n > 0, "no fallback arm found");
+    assert!(n > 0, "no fallback arm found in {out_name}");
     std::fs::write(&out_file, patched).unwrap();
+}
+
+fn main() {
+    let aidl_dir = PathBuf::from("aidl");
+    generate_one(
+        &aidl_dir,
+        "vendor/oplus/hardware/displaypanelfeature/IDisplayPanelFeature.aidl",
+        "bindings_dpf.rs",
+        "DPF_INTERFACE_HASH",
+    );
+    generate_one(
+        &aidl_dir,
+        "vendor/oplus/hardware/displaycolorfeature/IDisplayColorFeature.aidl",
+        "bindings_dcf.rs",
+        "DCF_INTERFACE_HASH",
+    );
     println!("cargo:rustc-link-lib=dylib=log");
 }

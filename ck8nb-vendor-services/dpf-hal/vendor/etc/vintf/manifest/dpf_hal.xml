@@ -4,4 +4,9 @@
         <version>1</version>
         <fqname>IDisplayPanelFeature/default</fqname>
     </hal>
+    <hal format="aidl">
+        <name>vendor.oplus.hardware.displaycolorfeature</name>
+        <version>1</version>
+        <fqname>IDisplayColorFeature/default</fqname>
+    </hal>
 </manifest>

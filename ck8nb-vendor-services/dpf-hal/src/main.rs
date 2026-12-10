@@ -8,12 +8,13 @@
 //      + 22ms backup), PM QoS `/dev/cpu_dma_latency = 0` for 400ms, nice -15 evdev/kmsg threads.
 //   4. Boot-armed + `set id=22/28` armed + Xia `UnknownTransaction` FOD delegation + `ID 217 = 15`.
 mod bindings;
+mod color_feature;
 mod fod_wake;
 mod gfpatch;
 mod logging;
 
 use rsbinder::{hub, BinderResult, Interface, ProcessState, StatusCode};
-use bindings::{BnDisplayPanelFeature, IDisplayPanelFeature};
+use bindings::{BnDisplayColorFeature, BnDisplayPanelFeature, IDisplayPanelFeature};
 use std::ffi::CString;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
@@ -793,6 +794,13 @@ fn main() {
     std::thread::spawn(fod_watch);
     std::thread::spawn(fod_icon_visibility_watch);
     ProcessState::start_thread_pool();
+    let dcf_binder = BnDisplayColorFeature::new_binder(color_feature::Dcf);
+    match hub::add_service(color_feature::SERVICE_NAME, dcf_binder.as_binder()) {
+        Ok(()) => logging::info(&format!("registered {}", color_feature::SERVICE_NAME)),
+        Err(e) => logging::error(&format!(
+            "dcf register failed: {e:?}; continuing DPF/FOD daemon"
+        )),
+    }
     let binder = BnDisplayPanelFeature::new_binder(Dpf);
     match hub::add_service(SERVICE_NAME, binder.as_binder()) {
         Ok(()) => logging::info(&format!("registered {SERVICE_NAME}")),
