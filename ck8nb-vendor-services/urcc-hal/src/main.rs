@@ -194,9 +194,7 @@ fn dispatch_res_state_request(data: &mut Parcel, reply: &mut Parcel) -> BinderRe
     } else {
         for (res_id, res_path) in reqs {
             if res_path.starts_with('/') {
-                let val = std::fs::read_to_string(&res_path)
-                    .map(|s| s.trim().to_string())
-                    .unwrap_or_else(|_| "0".to_string());
+                let val = read_sysfs_bounded(&res_path);
                 results.push((res_id, val, "0".to_string(), res_path));
             } else if res_id == RES_GPU_BUSY_PERCENTAGE {
                 results.push((res_id, format!("{gpu_pct}%"), "0".to_string(), String::new()));
@@ -285,4 +283,17 @@ fn main() {
         }
     }
     let _ = ProcessState::join_thread_pool();
+}
+
+/// Client-supplied paths are limited to sysfs/procfs, no "..", max 4 KiB read.
+fn read_sysfs_bounded(path: &str) -> String {
+    use std::io::Read;
+    if !(path.starts_with("/sys/") || path.starts_with("/proc/")) || path.contains("..") {
+        return "0".to_string();
+    }
+    let mut buf = String::new();
+    match std::fs::File::open(path).and_then(|f| f.take(4096).read_to_string(&mut buf)) {
+        Ok(_) => buf.trim().to_string(),
+        Err(_) => "0".to_string(),
+    }
 }

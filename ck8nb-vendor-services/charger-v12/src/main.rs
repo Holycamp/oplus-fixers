@@ -469,11 +469,14 @@ impl rsbinder::Remotable for ChargerBinderService {
             }
             129 => {
                 // setChgSwitch(int cmd, String arg1, bool enable) -> int
-                let _cmd: i32 = data.read().unwrap_or(0);
+                let cmd: i32 = data.read().unwrap_or(0);
                 let arg1: String = data.read().unwrap_or_default();
                 let enable_flag: i32 = data.read().unwrap_or(0);
                 let enable = parse_enable_str(&arg1) || enable_flag != 0;
-                set_bypass_state(enable);
+                // Only bypass cmds (same set as setChgConfig); other switches must not stop charging.
+                if matches!(cmd, 24 | 25 | 26 | 33) {
+                    set_bypass_state(enable);
+                }
                 reply_ok_i32(reply, 0)
             }
 

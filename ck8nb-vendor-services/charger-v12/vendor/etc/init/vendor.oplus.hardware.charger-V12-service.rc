@@ -1,0 +1,55 @@
+on post-fs-data
+    # Transsion CK8nB (Tecno Camon 20s Pro 5G / Dimensity 8020 MT6891 33W) hardware charger & bypass nodes
+    chown system system /sys/devices/platform/charger/bypass_charger
+    chmod 0666 /sys/devices/platform/charger/bypass_charger
+    chown system system /sys/devices/platform/mtk_charger/bypass_charger
+    chmod 0666 /sys/devices/platform/mtk_charger/bypass_charger
+    chown system system /sys/devices/platform/charger/tran_aichg_disable_charger
+    chmod 0666 /sys/devices/platform/charger/tran_aichg_disable_charger
+    chown system system /sys/devices/platform/mtk_charger/tran_aichg_disable_charger
+    chmod 0666 /sys/devices/platform/mtk_charger/tran_aichg_disable_charger
+    chown system system /sys/devices/platform/charger/adapter_capacity
+    chmod 0664 /sys/devices/platform/charger/adapter_capacity
+    chown system system /sys/devices/platform/charger/fast_chg_indicator
+    chmod 0666 /sys/devices/platform/charger/fast_chg_indicator
+    chown system system /sys/devices/platform/charger/Pump_Express
+    chmod 0664 /sys/devices/platform/charger/Pump_Express
+    chown system system /sys/devices/platform/charger/Charger_Type
+    chmod 0664 /sys/devices/platform/charger/Charger_Type
+
+    # Standard MT6891 power_supply nodes read/written by vendor.oplus.hardware.charger-V12-service
+    chown system system /sys/class/power_supply/battery/input_suspend
+    chmod 0666 /sys/class/power_supply/battery/input_suspend
+    chown system system /sys/class/power_supply/battery/charge_control_limit
+    chmod 0666 /sys/class/power_supply/battery/charge_control_limit
+    chown system system /sys/class/power_supply/battery/constant_charge_current
+    chmod 0664 /sys/class/power_supply/battery/constant_charge_current
+    chmod 0664 /sys/class/power_supply/usb/online
+    chmod 0664 /sys/class/power_supply/ac/online
+    chmod 0664 /sys/class/power_supply/mtk-master-charger/online
+    chmod 0664 /sys/class/power_supply/primary_chg/online
+    chmod 0664 /sys/class/power_supply/battery/status
+    chmod 0664 /sys/class/power_supply/battery/capacity
+    chmod 0664 /sys/class/power_supply/battery/voltage_now
+    chmod 0664 /sys/class/power_supply/battery/current_now
+    chmod 0664 /sys/class/power_supply/battery/temp
+
+    # Oplus virtual charger path permissions (if present on kernel/ramdisk)
+    chown system system /sys/class/oplus_chg/battery/mmi_charging_enable
+    chmod 0666 /sys/class/oplus_chg/battery/mmi_charging_enable
+    chown system system /sys/class/oplus_chg/battery/bcc_current
+    chmod 0666 /sys/class/oplus_chg/battery/bcc_current
+
+on property:sys.boot_completed=1
+    # Ensure bypass charging starts disabled on clean boot unless requested by ColorOS Game Space / Battery UI
+    write /sys/devices/platform/charger/bypass_charger 0
+    write /sys/devices/platform/mtk_charger/bypass_charger 0
+
+service vendor.oplus.charger-V12 /vendor/bin/hw/vendor.oplus.hardware.charger-V12-service
+    class hal
+    user root
+    group root system wakelock
+    capabilities BLOCK_SUSPEND SYS_NICE
+    seclabel u:r:hal_health_default:s0
+    oom_score_adj -1000
+    restart_period 5

@@ -336,12 +336,31 @@ fn force_hbm_after_wake() {
     LIT.store(false, Ordering::SeqCst);
     trigger_hbm_now();
 
-    // If this wake was a SOFOD press, re-inject clean FOD pulses after HBM settles so Goodix
-    // always gets a crisp optical frame once Keyguard + panel finish waking.
+    // If this wake was a SOFOD press, re-inject one clean FOD pulse after HBM + Keyguard settle,
+    // then send non-destructive HBM uevents. Only retry once at +350ms so we never abort Goodix mid-capture.
     if SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst) && !SOFOD_REINJECTED.swap(true, Ordering::SeqCst) {
         std::thread::spawn(|| {
-            // Pulse 1 (+35ms): catches AOD / warm wake
-            std::thread::sleep(std::time::Duration::from_millis(35));
+            // Primary pulse (+60ms after panel ready): panel is lit and Keyguard/Goodix is armed
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            if !DOWN.load(Ordering::SeqCst) || !SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst) {
+                return;
+            }
+            if !LIT.load(Ordering::SeqCst) {
+                trigger_hbm_now();
+            }
+            reinject_fod_down_into_tpd();
+            for delay_ms in [15u64, 35u64] {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                if !DOWN.load(Ordering::SeqCst) || !SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst) {
+                    return;
+                }
+                if LIT.load(Ordering::SeqCst) {
+                    send_full_hbm_uevent();
+                }
+            }
+
+            // Single late fallback (+350ms) only if finger is still held and phone hasn't unlocked yet
+            std::thread::sleep(std::time::Duration::from_millis(350));
             if !DOWN.load(Ordering::SeqCst) || !SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst) {
                 return;
             }
@@ -352,28 +371,6 @@ fn force_hbm_after_wake() {
             std::thread::sleep(std::time::Duration::from_millis(18));
             if DOWN.load(Ordering::SeqCst) && LIT.load(Ordering::SeqCst) {
                 send_full_hbm_uevent();
-            }
-            std::thread::sleep(std::time::Duration::from_millis(35));
-            if DOWN.load(Ordering::SeqCst) && LIT.load(Ordering::SeqCst) {
-                send_full_hbm_uevent();
-            }
-
-            // Pulse 2 (+140ms) & Pulse 3 (+160ms more): catches slow cold No-AOD wakes where
-            // Keyguard/Goodix finishes arming 150-350ms after lcm_setbacklight_cmdq.
-            for (idx, delay_ms) in [140u64, 160u64].iter().enumerate() {
-                std::thread::sleep(std::time::Duration::from_millis(*delay_ms));
-                if !DOWN.load(Ordering::SeqCst) || !SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst) {
-                    return;
-                }
-                let _ = idx;
-                if !LIT.load(Ordering::SeqCst) {
-                    trigger_hbm_now();
-                }
-                reinject_fod_down_into_tpd();
-                std::thread::sleep(std::time::Duration::from_millis(18));
-                if DOWN.load(Ordering::SeqCst) && LIT.load(Ordering::SeqCst) {
-                    send_full_hbm_uevent();
-                }
             }
         });
     }
@@ -515,11 +512,14 @@ fn evdev_fod_watch() {
                                         }
                                     }
                                 } else if ev.code == BTN_TOUCH && ev.value == 0 {
-                                    // Ignore FocalTech's spurious touch-reset BTN_TOUCH=0 during cold wake;
-                                    // once awake, physical finger lift always clears DOWN/LIT/HBM (even during SYNTH_REINJECT).
+                                    // Ignore FocalTech's spurious touch-reset BTN_TOUCH=0 for 450ms after a SOFOD wake;
+                                    // real finger lift still arrives via KEY_FOD_TRAN=0 / "fod finger up".
+                                    let since_wake = now_ms().saturating_sub(LAST_WAKE_MS.load(Ordering::SeqCst));
+                                    let in_sofod_grace = SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst) && since_wake < 450;
                                     if !SCREEN_OFF.load(Ordering::SeqCst)
                                         && !IN_DOZE.load(Ordering::SeqCst)
                                         && !WAKE_PENDING.load(Ordering::SeqCst)
+                                        && !in_sofod_grace
                                         && (DOWN.load(Ordering::SeqCst)
                                             || LIT.load(Ordering::SeqCst)
                                             || SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst))
@@ -634,7 +634,9 @@ fn fod_watch() {
                             } else if !IN_DOZE.load(Ordering::SeqCst) {
                                 SCREEN_OFF.store(false, Ordering::SeqCst);
                                 arm();
-                                if WAKE_PENDING.swap(false, Ordering::SeqCst) {
+                                if !SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst)
+                                    && WAKE_PENDING.swap(false, Ordering::SeqCst)
+                                {
                                     trigger_hbm_now();
                                 }
                             }
