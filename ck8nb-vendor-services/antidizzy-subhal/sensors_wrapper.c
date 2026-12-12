@@ -94,8 +94,13 @@ typedef struct sensor_t {
     uint32_t fifoMaxEventCount;
     const char* stringType;
     const char* requiredPermission;
+#ifdef __LP64__
+    int64_t maxDelay;
+    uint64_t flags;
+#else
     int32_t maxDelay;
     uint32_t flags;
+#endif
     void* reserved[2];
 } sensor_t;
 
@@ -144,7 +149,7 @@ typedef struct sensors_poll_device_1 {
 
 #if defined(__LP64__)
 _Static_assert(sizeof(struct sensors_module_t) == 264, "sensors_module_t must be 264 bytes on LP64");
-_Static_assert(sizeof(struct sensor_t) == 96,          "sensor_t must be 96 bytes on LP64");
+_Static_assert(sizeof(struct sensor_t) == 104,         "sensor_t must be 104 bytes on LP64");
 _Static_assert(sizeof(struct sensors_event_t) == 104,  "sensors_event_t must be 104 bytes on LP64");
 #endif
 
