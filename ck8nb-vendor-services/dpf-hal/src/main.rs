@@ -372,6 +372,20 @@ fn force_hbm_after_wake() {
             if DOWN.load(Ordering::SeqCst) && LIT.load(Ordering::SeqCst) {
                 send_full_hbm_uevent();
             }
+
+            // Deep-sleep cold-wake guard (+300ms more = ~710ms total): only if finger is still held
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            if !DOWN.load(Ordering::SeqCst) || !SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst) {
+                return;
+            }
+            if !LIT.load(Ordering::SeqCst) {
+                trigger_hbm_now();
+            }
+            reinject_fod_down_into_tpd();
+            std::thread::sleep(std::time::Duration::from_millis(18));
+            if DOWN.load(Ordering::SeqCst) && LIT.load(Ordering::SeqCst) {
+                send_full_hbm_uevent();
+            }
         });
     }
 }
@@ -382,7 +396,7 @@ fn start_panel_wake() {
         fod_wake::inject_wakeup();
         std::thread::spawn(|| {
             // 280ms fallback so we NEVER race ahead of No-AOD lcm_setbacklight_cmdq (prevents blink)
-            std::thread::sleep(std::time::Duration::from_millis(280));
+            std::thread::sleep(std::time::Duration::from_millis(420));
             if WAKE_PENDING.swap(false, Ordering::SeqCst) {
                 force_hbm_after_wake();
             }
@@ -515,7 +529,7 @@ fn evdev_fod_watch() {
                                     // Ignore FocalTech's spurious touch-reset BTN_TOUCH=0 for 450ms after a SOFOD wake;
                                     // real finger lift still arrives via KEY_FOD_TRAN=0 / "fod finger up".
                                     let since_wake = now_ms().saturating_sub(LAST_WAKE_MS.load(Ordering::SeqCst));
-                                    let in_sofod_grace = SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst) && since_wake < 450;
+                                    let in_sofod_grace = SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst) && since_wake < 750;
                                     if !SCREEN_OFF.load(Ordering::SeqCst)
                                         && !IN_DOZE.load(Ordering::SeqCst)
                                         && !WAKE_PENDING.load(Ordering::SeqCst)
