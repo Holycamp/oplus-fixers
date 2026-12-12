@@ -1,0 +1,660 @@
+/*
+ * CK8nB Motion Assist (OPlus AntiDizzy) Pure-C Sensor HAL 1.0 Wrapper
+ *
+ * Wraps stock /vendor/lib64/hw/sensors.mt6893.real.so via standard C HMI
+ * (struct sensors_module_t) with zero C++/HIDL/VNDK ABI coupling.
+ * Builds on free GitHub Actions ubuntu-latest using Android NDK clang.
+ *
+ * Exposes ColorOS 17 Motion Assist virtual sensors:
+ *   - 33171091 (0x01fa2693) oplus.sensor.car_scene  (on-change)
+ *   - 33171092 (0x01fa2694) oplus.sensor.car_motion (continuous)
+ */
+
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#ifdef __ANDROID__
+#include <android/log.h>
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO,  "CK8nB_AntiDizzy", __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "CK8nB_AntiDizzy", __VA_ARGS__)
+#else
+#define LOGI(...) do {} while (0)
+#define LOGE(...) do {} while (0)
+#endif
+
+/* ---- Standard Android libhardware/sensors.h C ABI (LP64 / aarch64) ---- */
+
+#define HARDWARE_MODULE_TAG         0x48574D54 /* 'HWMT' */
+#define HARDWARE_DEVICE_TAG         0x48574454 /* 'HWDT' */
+#define SENSORS_HARDWARE_MODULE_ID  "sensors"
+
+#define SENSOR_TYPE_META_DATA       0
+#define SENSOR_TYPE_ACCELEROMETER   1
+#define SENSOR_TYPE_GYROSCOPE       4
+#define META_DATA_FLUSH_COMPLETE    1
+
+#define SENSOR_FLAG_CONTINUOUS_MODE (0U << 1)
+#define SENSOR_FLAG_ON_CHANGE_MODE  (1U << 1)
+
+/* ColorOS 17 OplusFeatureAntiDizzy sensor types (decoded from oplus-services.jar) */
+#define SENSOR_TYPE_CAR_SCENE       33171091
+#define SENSOR_TYPE_CAR_MOTION      33171092
+
+#define REAL_SENSORS_SO_PATH        "/vendor/lib64/hw/sensors.mt6893.real.so"
+
+struct hw_module_t;
+struct hw_module_methods_t;
+struct hw_device_t;
+
+typedef struct hw_module_methods_t {
+    int (*open)(const struct hw_module_t* module, const char* id,
+                struct hw_device_t** device);
+} hw_module_methods_t;
+
+typedef struct hw_module_t {
+    uint32_t tag;
+    uint16_t module_api_version;
+    uint16_t hal_api_version;
+    const char* id;
+    const char* name;
+    const char* author;
+    struct hw_module_methods_t* methods;
+    void* dso;
+    uint64_t reserved[32 - 7];
+} hw_module_t;
+
+typedef struct hw_device_t {
+    uint32_t tag;
+    uint32_t version;
+    struct hw_module_t* module;
+    uint64_t reserved[12];
+    int (*close)(struct hw_device_t* device);
+} hw_device_t;
+
+typedef struct sensor_t {
+    const char* name;
+    const char* vendor;
+    int version;
+    int handle;
+    int type;
+    float maxRange;
+    float resolution;
+    float power;
+    int32_t minDelay;
+    uint32_t fifoReservedEventCount;
+    uint32_t fifoMaxEventCount;
+    const char* stringType;
+    const char* requiredPermission;
+    int32_t maxDelay;
+    uint32_t flags;
+    void* reserved[2];
+} sensor_t;
+
+typedef struct sensors_event_t {
+    int32_t version;
+    int32_t sensor;
+    int32_t type;
+    int32_t reserved0;
+    int64_t timestamp;
+    union {
+        float data[16];
+        struct {
+            int32_t what;
+            int32_t sensor;
+        } meta_data;
+    };
+    uint32_t flags;
+    uint32_t reserved1[3];
+} sensors_event_t;
+
+struct sensors_direct_mem_t;
+struct sensors_direct_cfg_t;
+
+typedef struct sensors_module_t {
+    struct hw_module_t common;
+    int (*get_sensors_list)(struct sensors_module_t* module,
+                            struct sensor_t const** list);
+    int (*set_operation_mode)(unsigned int mode);
+} sensors_module_t;
+
+typedef struct sensors_poll_device_1 {
+    struct hw_device_t common;
+    int (*activate)(struct sensors_poll_device_1* dev, int sensor_handle, int enabled);
+    int (*setDelay)(struct sensors_poll_device_1* dev, int sensor_handle, int64_t sampling_period_ns);
+    int (*poll)(struct sensors_poll_device_1* dev, sensors_event_t* data, int count);
+    int (*batch)(struct sensors_poll_device_1* dev, int sensor_handle, int flags,
+                 int64_t sampling_period_ns, int64_t max_report_latency_ns);
+    int (*flush)(struct sensors_poll_device_1* dev, int sensor_handle);
+    int (*inject_sensor_data)(struct sensors_poll_device_1* dev, const sensors_event_t* data);
+    int (*register_direct_channel)(struct sensors_poll_device_1* dev,
+                                   const struct sensors_direct_mem_t* mem, int channel_handle);
+    int (*config_direct_report)(struct sensors_poll_device_1* dev, int sensor_handle,
+                                int channel_handle, const struct sensors_direct_cfg_t* config);
+    void (*reserved_procs[5])(void);
+} sensors_poll_device_1_t;
+
+#if defined(__LP64__)
+_Static_assert(sizeof(struct sensors_module_t) == 264, "sensors_module_t must be 264 bytes on LP64");
+_Static_assert(sizeof(struct sensor_t) == 96,          "sensor_t must be 96 bytes on LP64");
+_Static_assert(sizeof(struct sensors_event_t) == 104,  "sensors_event_t must be 104 bytes on LP64");
+#endif
+
+/* ---- Wrapper State ---- */
+
+static pthread_once_t g_load_once = PTHREAD_ONCE_INIT;
+static void* g_real_dso = NULL;
+static struct sensors_module_t* g_real_hmi = NULL;
+
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct sensor_t* g_merged_list = NULL;
+static int g_merged_count = 0;
+
+static int g_accel_handle = -1;
+static int g_gyro_handle = -1;
+static int g_car_scene_handle = 0x7F01;
+static int g_car_motion_handle = 0x7F02;
+
+typedef struct wrapper_poll_device {
+    sensors_poll_device_1_t dev;
+    sensors_poll_device_1_t* real_dev;
+
+    bool fw_accel_active;
+    bool fw_gyro_active;
+    bool car_scene_active;
+    bool car_motion_active;
+
+    bool pending_scene_emit;
+    int pending_flush_scene;
+    int pending_flush_motion;
+
+    bool grav_init;
+    float gx, gy, gz;
+    float filt_x, filt_y;
+    float gyro_x, gyro_y, gyro_z;
+    int64_t last_motion_ns;
+    int64_t motion_period_ns;
+} wrapper_poll_device_t;
+
+static int64_t now_boottime_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_BOOTTIME, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+static void load_real_module(void) {
+    g_real_dso = dlopen(REAL_SENSORS_SO_PATH, RTLD_NOW);
+    if (!g_real_dso) {
+        LOGE("dlopen(%s) failed: %s", REAL_SENSORS_SO_PATH, dlerror());
+        return;
+    }
+    g_real_hmi = (struct sensors_module_t*)dlsym(g_real_dso, "HMI");
+    if (!g_real_hmi) {
+        LOGE("dlsym(HMI) failed: %s", dlerror());
+        return;
+    }
+    LOGI("Loaded real sensors HAL: %s (%s) api=0x%x",
+         g_real_hmi->common.name ? g_real_hmi->common.name : "?",
+         g_real_hmi->common.author ? g_real_hmi->common.author : "?",
+         g_real_hmi->common.module_api_version);
+}
+
+static bool ensure_real_loaded(void) {
+    pthread_once(&g_load_once, load_real_module);
+    return g_real_hmi != NULL;
+}
+
+/* ---- Module Callbacks ---- */
+
+static int wrap_get_sensors_list(struct sensors_module_t* module,
+                                 struct sensor_t const** list) {
+    (void)module;
+    if (!ensure_real_loaded() || !g_real_hmi->get_sensors_list) {
+        *list = NULL;
+        return 0;
+    }
+
+    pthread_mutex_lock(&g_lock);
+    if (g_merged_list != NULL) {
+        *list = g_merged_list;
+        int n = g_merged_count;
+        pthread_mutex_unlock(&g_lock);
+        return n;
+    }
+
+    const struct sensor_t* real_list = NULL;
+    int real_count = g_real_hmi->get_sensors_list(g_real_hmi, &real_list);
+    if (real_count <= 0 || !real_list) {
+        pthread_mutex_unlock(&g_lock);
+        *list = real_list;
+        return real_count;
+    }
+
+    int max_handle = 0;
+    for (int i = 0; i < real_count; i++) {
+        if (real_list[i].handle > max_handle) {
+            max_handle = real_list[i].handle;
+        }
+        if (real_list[i].type == SENSOR_TYPE_ACCELEROMETER && g_accel_handle < 0) {
+            g_accel_handle = real_list[i].handle;
+        }
+        if (real_list[i].type == SENSOR_TYPE_GYROSCOPE && g_gyro_handle < 0) {
+            g_gyro_handle = real_list[i].handle;
+        }
+    }
+
+    g_car_scene_handle  = (max_handle < 0x7000) ? (max_handle + 100) : (max_handle + 1);
+    g_car_motion_handle = g_car_scene_handle + 1;
+
+    g_merged_list = (struct sensor_t*)calloc((size_t)(real_count + 2), sizeof(struct sensor_t));
+    if (!g_merged_list) {
+        pthread_mutex_unlock(&g_lock);
+        *list = real_list;
+        return real_count;
+    }
+
+    memcpy(g_merged_list, real_list, (size_t)real_count * sizeof(struct sensor_t));
+
+    /* Virtual Sensor 1: OPLUS Car Scene (33171091) */
+    struct sensor_t* s_scene = &g_merged_list[real_count];
+    s_scene->name               = "OPLUS Car Scene (CK8nB)";
+    s_scene->vendor             = "OPLUS";
+    s_scene->version            = 1;
+    s_scene->handle             = g_car_scene_handle;
+    s_scene->type               = SENSOR_TYPE_CAR_SCENE;
+    s_scene->maxRange           = 10.0f;
+    s_scene->resolution         = 1.0f;
+    s_scene->power              = 0.1f;
+    s_scene->minDelay           = 0;
+    s_scene->maxDelay           = 0;
+    s_scene->stringType         = "oplus.sensor.car_scene";
+    s_scene->requiredPermission = "";
+    s_scene->flags              = SENSOR_FLAG_ON_CHANGE_MODE;
+
+    /* Virtual Sensor 2: OPLUS Car Motion (33171092) */
+    struct sensor_t* s_motion = &g_merged_list[real_count + 1];
+    s_motion->name               = "OPLUS Car Motion (CK8nB)";
+    s_motion->vendor             = "OPLUS";
+    s_motion->version            = 1;
+    s_motion->handle             = g_car_motion_handle;
+    s_motion->type               = SENSOR_TYPE_CAR_MOTION;
+    s_motion->maxRange           = 100.0f;
+    s_motion->resolution         = 0.01f;
+    s_motion->power              = 0.5f;
+    s_motion->minDelay           = 20000;   /* 50 Hz */
+    s_motion->maxDelay           = 200000;  /* 5 Hz */
+    s_motion->stringType         = "oplus.sensor.car_motion";
+    s_motion->requiredPermission = "";
+    s_motion->flags              = SENSOR_FLAG_CONTINUOUS_MODE;
+
+    g_merged_count = real_count + 2;
+    LOGI("Merged sensors: real=%d + 2 AntiDizzy (scene=%d, motion=%d; accel=%d, gyro=%d)",
+         real_count, g_car_scene_handle, g_car_motion_handle, g_accel_handle, g_gyro_handle);
+
+    *list = g_merged_list;
+    int n = g_merged_count;
+    pthread_mutex_unlock(&g_lock);
+    return n;
+}
+
+static int wrap_set_operation_mode(unsigned int mode) {
+    if (!ensure_real_loaded()) return -ENOSYS;
+    if (g_real_hmi->set_operation_mode) {
+        return g_real_hmi->set_operation_mode(mode);
+    }
+    return 0;
+}
+
+/* ---- Device Callbacks ---- */
+
+static void sync_hw_sensors_locked(wrapper_poll_device_t* w) {
+    if (!w->real_dev || !w->real_dev->activate) return;
+    bool need_virtual = w->car_scene_active || w->car_motion_active;
+
+    if (g_accel_handle >= 0) {
+        bool want = w->fw_accel_active || need_virtual;
+        if (want && need_virtual && !w->fw_accel_active && w->real_dev->batch) {
+            w->real_dev->batch(w->real_dev, g_accel_handle, 0, 20000000LL, 0);
+        }
+        w->real_dev->activate(w->real_dev, g_accel_handle, want ? 1 : 0);
+    }
+    if (g_gyro_handle >= 0) {
+        bool want = w->fw_gyro_active || need_virtual;
+        if (want && need_virtual && !w->fw_gyro_active && w->real_dev->batch) {
+            w->real_dev->batch(w->real_dev, g_gyro_handle, 0, 20000000LL, 0);
+        }
+        w->real_dev->activate(w->real_dev, g_gyro_handle, want ? 1 : 0);
+    }
+}
+
+static int wrap_activate(sensors_poll_device_1_t* dev, int sensor_handle, int enabled) {
+    wrapper_poll_device_t* w = (wrapper_poll_device_t*)dev;
+    pthread_mutex_lock(&g_lock);
+
+    if (sensor_handle == g_car_scene_handle) {
+        w->car_scene_active = (enabled != 0);
+        if (w->car_scene_active) {
+            w->pending_scene_emit = true;
+        }
+        sync_hw_sensors_locked(w);
+        LOGI("activate(car_scene=%d) -> %d", sensor_handle, enabled);
+        pthread_mutex_unlock(&g_lock);
+        return 0;
+    }
+
+    if (sensor_handle == g_car_motion_handle) {
+        w->car_motion_active = (enabled != 0);
+        if (w->car_motion_active) {
+            w->grav_init = false;
+            w->filt_x = 0.0f;
+            w->filt_y = 0.0f;
+            w->last_motion_ns = 0;
+        }
+        sync_hw_sensors_locked(w);
+        LOGI("activate(car_motion=%d) -> %d", sensor_handle, enabled);
+        pthread_mutex_unlock(&g_lock);
+        return 0;
+    }
+
+    if (sensor_handle == g_accel_handle) {
+        w->fw_accel_active = (enabled != 0);
+        if (!enabled && (w->car_scene_active || w->car_motion_active)) {
+            pthread_mutex_unlock(&g_lock);
+            return 0;
+        }
+    } else if (sensor_handle == g_gyro_handle) {
+        w->fw_gyro_active = (enabled != 0);
+        if (!enabled && (w->car_scene_active || w->car_motion_active)) {
+            pthread_mutex_unlock(&g_lock);
+            return 0;
+        }
+    }
+
+    pthread_mutex_unlock(&g_lock);
+    return w->real_dev->activate(w->real_dev, sensor_handle, enabled);
+}
+
+static int wrap_setDelay(sensors_poll_device_1_t* dev, int sensor_handle, int64_t ns) {
+    wrapper_poll_device_t* w = (wrapper_poll_device_t*)dev;
+    if (sensor_handle == g_car_scene_handle) return 0;
+    if (sensor_handle == g_car_motion_handle) {
+        pthread_mutex_lock(&g_lock);
+        w->motion_period_ns = (ns < 18000000LL) ? 18000000LL : ns;
+        pthread_mutex_unlock(&g_lock);
+        return 0;
+    }
+    if (w->real_dev->setDelay) {
+        return w->real_dev->setDelay(w->real_dev, sensor_handle, ns);
+    }
+    return 0;
+}
+
+static int wrap_batch(sensors_poll_device_1_t* dev, int sensor_handle, int flags,
+                      int64_t sampling_period_ns, int64_t max_report_latency_ns) {
+    wrapper_poll_device_t* w = (wrapper_poll_device_t*)dev;
+    if (sensor_handle == g_car_scene_handle) return 0;
+    if (sensor_handle == g_car_motion_handle) {
+        pthread_mutex_lock(&g_lock);
+        w->motion_period_ns = (sampling_period_ns < 18000000LL) ? 18000000LL : sampling_period_ns;
+        pthread_mutex_unlock(&g_lock);
+        return 0;
+    }
+    if (w->real_dev->batch) {
+        return w->real_dev->batch(w->real_dev, sensor_handle, flags,
+                                  sampling_period_ns, max_report_latency_ns);
+    }
+    return 0;
+}
+
+static int wrap_flush(sensors_poll_device_1_t* dev, int sensor_handle) {
+    wrapper_poll_device_t* w = (wrapper_poll_device_t*)dev;
+    if (sensor_handle == g_car_scene_handle) {
+        pthread_mutex_lock(&g_lock);
+        w->pending_flush_scene++;
+        pthread_mutex_unlock(&g_lock);
+        return 0;
+    }
+    if (sensor_handle == g_car_motion_handle) {
+        pthread_mutex_lock(&g_lock);
+        w->pending_flush_motion++;
+        pthread_mutex_unlock(&g_lock);
+        return 0;
+    }
+    if (w->real_dev->flush) {
+        return w->real_dev->flush(w->real_dev, sensor_handle);
+    }
+    return -EINVAL;
+}
+
+static int wrap_inject_sensor_data(sensors_poll_device_1_t* dev, const sensors_event_t* data) {
+    wrapper_poll_device_t* w = (wrapper_poll_device_t*)dev;
+    if (w->real_dev->inject_sensor_data) {
+        return w->real_dev->inject_sensor_data(w->real_dev, data);
+    }
+    return -EINVAL;
+}
+
+static int wrap_register_direct_channel(sensors_poll_device_1_t* dev,
+                                        const struct sensors_direct_mem_t* mem,
+                                        int channel_handle) {
+    wrapper_poll_device_t* w = (wrapper_poll_device_t*)dev;
+    if (w->real_dev->register_direct_channel) {
+        return w->real_dev->register_direct_channel(w->real_dev, mem, channel_handle);
+    }
+    return -EINVAL;
+}
+
+static int wrap_config_direct_report(sensors_poll_device_1_t* dev, int sensor_handle,
+                                     int channel_handle,
+                                     const struct sensors_direct_cfg_t* config) {
+    wrapper_poll_device_t* w = (wrapper_poll_device_t*)dev;
+    if (sensor_handle == g_car_scene_handle || sensor_handle == g_car_motion_handle) {
+        return -EINVAL;
+    }
+    if (w->real_dev->config_direct_report) {
+        return w->real_dev->config_direct_report(w->real_dev, sensor_handle, channel_handle, config);
+    }
+    return -EINVAL;
+}
+
+static int wrap_poll(sensors_poll_device_1_t* dev, sensors_event_t* data, int count) {
+    wrapper_poll_device_t* w = (wrapper_poll_device_t*)dev;
+    if (count <= 0 || !data) return -EINVAL;
+
+    /* Reserve up to 2 tail slots for synthesized AntiDizzy events when buffer allows */
+    int reserve = (count >= 4) ? 2 : 0;
+    int n = w->real_dev->poll(w->real_dev, data, count - reserve);
+    if (n < 0) return n;
+
+    pthread_mutex_lock(&g_lock);
+    bool active = w->car_scene_active || w->car_motion_active ||
+                  w->pending_scene_emit || w->pending_flush_scene > 0 ||
+                  w->pending_flush_motion > 0;
+    if (!active) {
+        pthread_mutex_unlock(&g_lock);
+        return n;
+    }
+
+    int out = n;
+
+    /* 1. Flush-complete metadata events if requested */
+    while (w->pending_flush_scene > 0 && out < count) {
+        sensors_event_t* ev = &data[out++];
+        memset(ev, 0, sizeof(*ev));
+        ev->version          = (int32_t)sizeof(sensors_event_t);
+        ev->sensor           = 0;
+        ev->type             = SENSOR_TYPE_META_DATA;
+        ev->timestamp        = now_boottime_ns();
+        ev->meta_data.what   = META_DATA_FLUSH_COMPLETE;
+        ev->meta_data.sensor = g_car_scene_handle;
+        w->pending_flush_scene--;
+    }
+    while (w->pending_flush_motion > 0 && out < count) {
+        sensors_event_t* ev = &data[out++];
+        memset(ev, 0, sizeof(*ev));
+        ev->version          = (int32_t)sizeof(sensors_event_t);
+        ev->sensor           = 0;
+        ev->type             = SENSOR_TYPE_META_DATA;
+        ev->timestamp        = now_boottime_ns();
+        ev->meta_data.what   = META_DATA_FLUSH_COMPLETE;
+        ev->meta_data.sensor = g_car_motion_handle;
+        w->pending_flush_motion--;
+    }
+
+    /* 2. Emit CAR_SCENE (33171091) immediately on activation */
+    if (w->pending_scene_emit && out < count) {
+        sensors_event_t* ev = &data[out++];
+        memset(ev, 0, sizeof(*ev));
+        ev->version   = (int32_t)sizeof(sensors_event_t);
+        ev->sensor    = g_car_scene_handle;
+        ev->type      = SENSOR_TYPE_CAR_SCENE;
+        ev->timestamp = now_boottime_ns();
+        ev->data[0]   = 0.0f;
+        ev->data[1]   = 1.0f; /* int scene state: 1 = active in-vehicle */
+        w->pending_scene_emit = false;
+    }
+
+    /* 3. Feed real accel/gyro events into AntiDizzy filter */
+    bool have_accel = false;
+    float last_ax = 0.0f, last_ay = 0.0f, last_az = 9.81f;
+    int64_t last_ts = 0;
+
+    for (int i = 0; i < n; i++) {
+        if (data[i].type == SENSOR_TYPE_GYROSCOPE) {
+            w->gyro_x = data[i].data[0];
+            w->gyro_y = data[i].data[1];
+            w->gyro_z = data[i].data[2];
+        } else if (data[i].type == SENSOR_TYPE_ACCELEROMETER) {
+            last_ax = data[i].data[0];
+            last_ay = data[i].data[1];
+            last_az = data[i].data[2];
+            last_ts = data[i].timestamp;
+            have_accel = true;
+
+            if (!w->grav_init) {
+                w->gx = last_ax;
+                w->gy = last_ay;
+                w->gz = last_az;
+                w->grav_init = true;
+            } else {
+                const float alpha = 0.90f;
+                w->gx = alpha * w->gx + (1.0f - alpha) * last_ax;
+                w->gy = alpha * w->gy + (1.0f - alpha) * last_ay;
+                w->gz = alpha * w->gz + (1.0f - alpha) * last_az;
+            }
+        }
+    }
+
+    /* 4. Emit CAR_MOTION (33171092) at requested cadence */
+    if (w->car_motion_active && have_accel && out < count) {
+        int64_t ts = (last_ts > 0) ? last_ts : now_boottime_ns();
+        int64_t min_gap = (w->motion_period_ns > 0) ? w->motion_period_ns : 18000000LL;
+        if (w->last_motion_ns == 0 || (ts - w->last_motion_ns) >= min_gap) {
+            float raw_x = (last_ax - w->gx) + 0.35f * w->gyro_z;
+            float raw_y = (last_ay - w->gy) + 0.35f * w->gyro_x;
+            w->filt_x = 0.80f * w->filt_x + 0.20f * raw_x;
+            w->filt_y = 0.80f * w->filt_y + 0.20f * raw_y;
+
+            sensors_event_t* ev = &data[out++];
+            memset(ev, 0, sizeof(*ev));
+            ev->version   = (int32_t)sizeof(sensors_event_t);
+            ev->sensor    = g_car_motion_handle;
+            ev->type      = SENSOR_TYPE_CAR_MOTION;
+            ev->timestamp = ts;
+            ev->data[0]   = 0.0f;
+            ev->data[1]   = raw_x;
+            ev->data[2]   = raw_y;
+            ev->data[3]   = 1.0f;      /* status = valid */
+            ev->data[4]   = w->filt_x;
+            ev->data[5]   = w->filt_y;
+            ev->data[6]   = 0.0f;
+            ev->data[7]   = 0.0f;
+            ev->data[8]   = last_ax;
+            ev->data[9]   = last_ay;
+            ev->data[10]  = last_az;
+            w->last_motion_ns = ts;
+        }
+    }
+
+    pthread_mutex_unlock(&g_lock);
+    return out;
+}
+
+static int wrap_close(struct hw_device_t* device) {
+    wrapper_poll_device_t* w = (wrapper_poll_device_t*)device;
+    int rc = 0;
+    if (w->real_dev && w->real_dev->common.close) {
+        rc = w->real_dev->common.close(&w->real_dev->common);
+    }
+    free(w);
+    return rc;
+}
+
+static int wrap_open(const struct hw_module_t* module, const char* id,
+                     struct hw_device_t** device) {
+    if (!ensure_real_loaded() || !g_real_hmi->common.methods || !g_real_hmi->common.methods->open) {
+        return -ENOSYS;
+    }
+
+    struct hw_device_t* real_hw_dev = NULL;
+    int rc = g_real_hmi->common.methods->open(&g_real_hmi->common, id, &real_hw_dev);
+    if (rc != 0 || !real_hw_dev) {
+        LOGE("real open(%s) failed: %d", id ? id : "null", rc);
+        return rc;
+    }
+
+    wrapper_poll_device_t* w = (wrapper_poll_device_t*)calloc(1, sizeof(wrapper_poll_device_t));
+    if (!w) {
+        if (real_hw_dev->close) real_hw_dev->close(real_hw_dev);
+        return -ENOMEM;
+    }
+
+    w->real_dev = (sensors_poll_device_1_t*)real_hw_dev;
+    w->motion_period_ns = 20000000LL; /* 50 Hz default */
+
+    w->dev.common.tag     = HARDWARE_DEVICE_TAG;
+    w->dev.common.version = real_hw_dev->version;
+    w->dev.common.module  = (struct hw_module_t*)module;
+    w->dev.common.close   = wrap_close;
+
+    w->dev.activate                = wrap_activate;
+    w->dev.setDelay                = wrap_setDelay;
+    w->dev.poll                    = wrap_poll;
+    w->dev.batch                   = wrap_batch;
+    w->dev.flush                   = wrap_flush;
+    w->dev.inject_sensor_data      = wrap_inject_sensor_data;
+    w->dev.register_direct_channel = wrap_register_direct_channel;
+    w->dev.config_direct_report    = wrap_config_direct_report;
+
+    *device = &w->dev.common;
+    LOGI("Opened wrapped sensors device (version=0x%x)", real_hw_dev->version);
+    return 0;
+}
+
+static struct hw_module_methods_t g_module_methods = {
+    .open = wrap_open,
+};
+
+struct sensors_module_t HAL_MODULE_INFO_SYM __attribute__((visibility("default"))) = {
+    .common = {
+        .tag                = HARDWARE_MODULE_TAG,
+        .module_api_version = 1,
+        .hal_api_version    = 0,
+        .id                 = SENSORS_HARDWARE_MODULE_ID,
+        .name               = "CK8nB Motion Assist Sensors Wrapper",
+        .author             = "Holycamp / CK8nB ColorOS 17 Port",
+        .methods            = &g_module_methods,
+        .dso                = NULL,
+        .reserved           = {0},
+    },
+    .get_sensors_list   = wrap_get_sensors_list,
+    .set_operation_mode = wrap_set_operation_mode,
+};
