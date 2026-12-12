@@ -188,7 +188,16 @@ impl rsbinder::Remotable for PerfService {
 }
 
 fn main() {
-    log_info("OplusPerfHal (IPerformance V3 v2.4.1 smoothed CPU %, zero-cap on-demand) starting");
+    log_info("OplusPerfHal (IPerformance V3 v2.4.2 smoothed CPU % + MT6891 PPM efficiency) starting");
+    // Apply proven MT6891 PPM efficiency ceiling once at boot (delayed 20s so boot completes at full speed)
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(20));
+        let _ = std::fs::write("/proc/ppm/policy_status", "8 1\n");
+        let _ = std::fs::write("/proc/ppm/policy/hard_userlimit_max_cpu_freq", "0 1800000\n");
+        let _ = std::fs::write("/proc/ppm/policy/hard_userlimit_max_cpu_freq", "1 2032000\n");
+        let _ = std::fs::write("/proc/ppm/policy/hard_userlimit_max_cpu_freq", "2 2127000\n");
+        log_info("applied MT6891 PPM efficiency ceiling (1.80/2.03/2.13 GHz) + LCM_OFF");
+    });
     if let Some((t, i)) = read_proc_stat_totals() {
         let mut st = CPU_STATE.lock().unwrap_or_else(|e| e.into_inner());
         st.prev_total = t;
