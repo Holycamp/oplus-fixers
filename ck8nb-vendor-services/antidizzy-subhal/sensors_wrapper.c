@@ -1,13 +1,14 @@
 /*
- * CK8nB Motion Assist (OPlus AntiDizzy) Pure-C Sensor HAL 1.0 Wrapper
+ * CK8nB Motion Assist + Adaptive Tone Pure-C Sensor HAL 1.0 Wrapper (v2.2)
  *
  * Wraps stock /vendor/lib64/hw/sensors.mt6893.real.so via standard C HMI
  * (struct sensors_module_t) with zero C++/HIDL/VNDK ABI coupling.
  * Builds on free GitHub Actions ubuntu-latest using Android NDK clang.
  *
- * Exposes ColorOS 17 Motion Assist virtual sensors:
- *   - 33171091 (0x01fa2693) oplus.sensor.car_scene  (on-change)
- *   - 33171092 (0x01fa2694) oplus.sensor.car_motion (continuous)
+ * Exposes ColorOS 17 virtual sensors:
+ *   - 33171091 (0x01fa2693) oplus.sensor.car_scene  (on-change,  Motion Assist)
+ *   - 33171092 (0x01fa2694) oplus.sensor.car_motion (continuous, Motion Assist)
+ *   - 33171001 (0x01fa2639) oplus.sensor.cct        (on-change,  Adaptive Tone)
  */
 
 #define _GNU_SOURCE
@@ -24,8 +25,8 @@
 
 #ifdef __ANDROID__
 #include <android/log.h>
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO,  "CK8nB_AntiDizzy", __VA_ARGS__)
-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "CK8nB_AntiDizzy", __VA_ARGS__)
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO,  "CK8nB_SensorsWrap", __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "CK8nB_SensorsWrap", __VA_ARGS__)
 #else
 #define LOGI(...) do {} while (0)
 #define LOGE(...) do {} while (0)
@@ -40,14 +41,16 @@
 #define SENSOR_TYPE_META_DATA       0
 #define SENSOR_TYPE_ACCELEROMETER   1
 #define SENSOR_TYPE_GYROSCOPE       4
+#define SENSOR_TYPE_LIGHT           5
 #define META_DATA_FLUSH_COMPLETE    1
 
 #define SENSOR_FLAG_CONTINUOUS_MODE (0U << 1)
 #define SENSOR_FLAG_ON_CHANGE_MODE  (1U << 1)
 
-/* ColorOS 17 OplusFeatureAntiDizzy sensor types (decoded from oplus-services.jar) */
-#define SENSOR_TYPE_CAR_SCENE       33171091
-#define SENSOR_TYPE_CAR_MOTION      33171092
+/* ColorOS 17 virtual sensor types (decoded from oplus-services.jar) */
+#define SENSOR_TYPE_CAR_SCENE       33171091 /* 0x01fa2693 */
+#define SENSOR_TYPE_CAR_MOTION      33171092 /* 0x01fa2694 */
+#define SENSOR_TYPE_CCT             33171001 /* 0x01fa2639 */
 
 #define REAL_SENSORS_SO_PATH        "/vendor/lib64/hw/sensors.mt6893.real.so"
 
@@ -165,34 +168,78 @@ static int g_merged_count = 0;
 
 static int g_accel_handle = -1;
 static int g_gyro_handle = -1;
-static int g_car_scene_handle = 0x7F01;
+static int g_light_handle = -1;
+
+static int g_car_scene_handle  = 0x7F01;
 static int g_car_motion_handle = 0x7F02;
+static int g_cct_handle        = 0x7F03;
 
 typedef struct wrapper_poll_device {
     sensors_poll_device_1_t dev;
     sensors_poll_device_1_t* real_dev;
 
+    /* Framework activation state for underlying hardware sensors */
     bool fw_accel_active;
     bool fw_gyro_active;
+    bool fw_light_active;
+
+    /* Virtual sensor activation state */
     bool car_scene_active;
     bool car_motion_active;
+    bool cct_active;
 
     bool pending_scene_emit;
+    bool pending_cct_emit;
     int pending_flush_scene;
     int pending_flush_motion;
+    int pending_flush_cct;
 
+    /* AntiDizzy filter state */
     bool grav_init;
     float gx, gy, gz;
     float filt_x, filt_y;
     float gyro_x, gyro_y, gyro_z;
     int64_t last_motion_ns;
     int64_t motion_period_ns;
+
+    /* Adaptive Tone virtual CCT filter state */
+    bool lux_init;
+    float filt_lux;
+    float last_emitted_cct;
+    float last_emitted_lux;
+    int64_t last_cct_ns;
 } wrapper_poll_device_t;
 
 static int64_t now_boottime_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_BOOTTIME, &ts);
     return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+/*
+ * Map ambient lux (from stk33562_l) to a smooth, natural Kelvin CCT estimate:
+ *   <= 10 lux   (dark room)       -> 3500 K (warm)
+ *   10..80 lux  (dim indoor)      -> 3500..4600 K
+ *   80..500 lux (bright indoor)   -> 4600..5800 K
+ *   500..3000   (daylight/window) -> 5800..6800 K
+ *   > 3000 lux  (outdoor sun)     -> 7000 K (cool/neutral daylight)
+ */
+static float lux_to_cct(float lux) {
+    if (lux < 0.0f) lux = 0.0f;
+    if (lux <= 10.0f) return 3500.0f;
+    if (lux <= 80.0f) {
+        float t = logf(lux / 10.0f) / logf(8.0f);
+        return 3500.0f + t * 1100.0f;
+    }
+    if (lux <= 500.0f) {
+        float t = logf(lux / 80.0f) / logf(6.25f);
+        return 4600.0f + t * 1200.0f;
+    }
+    if (lux <= 3000.0f) {
+        float t = logf(lux / 500.0f) / logf(6.0f);
+        return 5800.0f + t * 1000.0f;
+    }
+    return 7000.0f;
 }
 
 static void load_real_module(void) {
@@ -254,12 +301,16 @@ static int wrap_get_sensors_list(struct sensors_module_t* module,
         if (real_list[i].type == SENSOR_TYPE_GYROSCOPE && g_gyro_handle < 0) {
             g_gyro_handle = real_list[i].handle;
         }
+        if (real_list[i].type == SENSOR_TYPE_LIGHT && g_light_handle < 0) {
+            g_light_handle = real_list[i].handle;
+        }
     }
 
     g_car_scene_handle  = (max_handle < 0x7000) ? (max_handle + 100) : (max_handle + 1);
     g_car_motion_handle = g_car_scene_handle + 1;
+    g_cct_handle        = g_car_motion_handle + 1;
 
-    g_merged_list = (struct sensor_t*)calloc((size_t)(real_count + 2), sizeof(struct sensor_t));
+    g_merged_list = (struct sensor_t*)calloc((size_t)(real_count + 3), sizeof(struct sensor_t));
     if (!g_merged_list) {
         pthread_mutex_unlock(&g_lock);
         *list = real_list;
@@ -300,9 +351,26 @@ static int wrap_get_sensors_list(struct sensors_module_t* module,
     s_motion->requiredPermission = "";
     s_motion->flags              = SENSOR_FLAG_CONTINUOUS_MODE;
 
-    g_merged_count = real_count + 2;
-    LOGI("Merged sensors: real=%d + 2 AntiDizzy (scene=%d, motion=%d; accel=%d, gyro=%d)",
-         real_count, g_car_scene_handle, g_car_motion_handle, g_accel_handle, g_gyro_handle);
+    /* Virtual Sensor 3: OPLUS Ambient CCT (33171001) for Adaptive Tone */
+    struct sensor_t* s_cct = &g_merged_list[real_count + 2];
+    s_cct->name               = "OPLUS Ambient CCT (CK8nB)";
+    s_cct->vendor             = "OPLUS";
+    s_cct->version            = 1;
+    s_cct->handle             = g_cct_handle;
+    s_cct->type               = SENSOR_TYPE_CCT;
+    s_cct->maxRange           = 20000.0f;
+    s_cct->resolution         = 1.0f;
+    s_cct->power              = 0.1f;
+    s_cct->minDelay           = 0;
+    s_cct->maxDelay           = 0;
+    s_cct->stringType         = "oplus.sensor.cct";
+    s_cct->requiredPermission = "";
+    s_cct->flags              = SENSOR_FLAG_ON_CHANGE_MODE;
+
+    g_merged_count = real_count + 3;
+    LOGI("Merged sensors: real=%d + 3 virtual (scene=%d, motion=%d, cct=%d; accel=%d, gyro=%d, light=%d)",
+         real_count, g_car_scene_handle, g_car_motion_handle, g_cct_handle,
+         g_accel_handle, g_gyro_handle, g_light_handle);
 
     *list = g_merged_list;
     int n = g_merged_count;
@@ -322,21 +390,28 @@ static int wrap_set_operation_mode(unsigned int mode) {
 
 static void sync_hw_sensors_locked(wrapper_poll_device_t* w) {
     if (!w->real_dev || !w->real_dev->activate) return;
-    bool need_virtual = w->car_scene_active || w->car_motion_active;
+    bool need_imu = w->car_scene_active || w->car_motion_active;
 
     if (g_accel_handle >= 0) {
-        bool want = w->fw_accel_active || need_virtual;
-        if (want && need_virtual && !w->fw_accel_active && w->real_dev->batch) {
+        bool want = w->fw_accel_active || need_imu;
+        if (want && need_imu && !w->fw_accel_active && w->real_dev->batch) {
             w->real_dev->batch(w->real_dev, g_accel_handle, 0, 20000000LL, 0);
         }
         w->real_dev->activate(w->real_dev, g_accel_handle, want ? 1 : 0);
     }
     if (g_gyro_handle >= 0) {
-        bool want = w->fw_gyro_active || need_virtual;
-        if (want && need_virtual && !w->fw_gyro_active && w->real_dev->batch) {
+        bool want = w->fw_gyro_active || need_imu;
+        if (want && need_imu && !w->fw_gyro_active && w->real_dev->batch) {
             w->real_dev->batch(w->real_dev, g_gyro_handle, 0, 20000000LL, 0);
         }
         w->real_dev->activate(w->real_dev, g_gyro_handle, want ? 1 : 0);
+    }
+    if (g_light_handle >= 0) {
+        bool want = w->fw_light_active || w->cct_active;
+        if (want && w->cct_active && !w->fw_light_active && w->real_dev->batch) {
+            w->real_dev->batch(w->real_dev, g_light_handle, 0, 200000000LL, 0);
+        }
+        w->real_dev->activate(w->real_dev, g_light_handle, want ? 1 : 0);
     }
 }
 
@@ -369,6 +444,18 @@ static int wrap_activate(sensors_poll_device_1_t* dev, int sensor_handle, int en
         return 0;
     }
 
+    if (sensor_handle == g_cct_handle) {
+        w->cct_active = (enabled != 0);
+        if (w->cct_active) {
+            w->pending_cct_emit = true;
+            w->last_cct_ns = 0;
+        }
+        sync_hw_sensors_locked(w);
+        LOGI("activate(cct=%d) -> %d", sensor_handle, enabled);
+        pthread_mutex_unlock(&g_lock);
+        return 0;
+    }
+
     if (sensor_handle == g_accel_handle) {
         w->fw_accel_active = (enabled != 0);
         if (!enabled && (w->car_scene_active || w->car_motion_active)) {
@@ -381,6 +468,12 @@ static int wrap_activate(sensors_poll_device_1_t* dev, int sensor_handle, int en
             pthread_mutex_unlock(&g_lock);
             return 0;
         }
+    } else if (sensor_handle == g_light_handle) {
+        w->fw_light_active = (enabled != 0);
+        if (!enabled && w->cct_active) {
+            pthread_mutex_unlock(&g_lock);
+            return 0;
+        }
     }
 
     pthread_mutex_unlock(&g_lock);
@@ -389,7 +482,7 @@ static int wrap_activate(sensors_poll_device_1_t* dev, int sensor_handle, int en
 
 static int wrap_setDelay(sensors_poll_device_1_t* dev, int sensor_handle, int64_t ns) {
     wrapper_poll_device_t* w = (wrapper_poll_device_t*)dev;
-    if (sensor_handle == g_car_scene_handle) return 0;
+    if (sensor_handle == g_car_scene_handle || sensor_handle == g_cct_handle) return 0;
     if (sensor_handle == g_car_motion_handle) {
         pthread_mutex_lock(&g_lock);
         w->motion_period_ns = (ns < 18000000LL) ? 18000000LL : ns;
@@ -405,7 +498,7 @@ static int wrap_setDelay(sensors_poll_device_1_t* dev, int sensor_handle, int64_
 static int wrap_batch(sensors_poll_device_1_t* dev, int sensor_handle, int flags,
                       int64_t sampling_period_ns, int64_t max_report_latency_ns) {
     wrapper_poll_device_t* w = (wrapper_poll_device_t*)dev;
-    if (sensor_handle == g_car_scene_handle) return 0;
+    if (sensor_handle == g_car_scene_handle || sensor_handle == g_cct_handle) return 0;
     if (sensor_handle == g_car_motion_handle) {
         pthread_mutex_lock(&g_lock);
         w->motion_period_ns = (sampling_period_ns < 18000000LL) ? 18000000LL : sampling_period_ns;
@@ -430,6 +523,12 @@ static int wrap_flush(sensors_poll_device_1_t* dev, int sensor_handle) {
     if (sensor_handle == g_car_motion_handle) {
         pthread_mutex_lock(&g_lock);
         w->pending_flush_motion++;
+        pthread_mutex_unlock(&g_lock);
+        return 0;
+    }
+    if (sensor_handle == g_cct_handle) {
+        pthread_mutex_lock(&g_lock);
+        w->pending_flush_cct++;
         pthread_mutex_unlock(&g_lock);
         return 0;
     }
@@ -461,7 +560,9 @@ static int wrap_config_direct_report(sensors_poll_device_1_t* dev, int sensor_ha
                                      int channel_handle,
                                      const struct sensors_direct_cfg_t* config) {
     wrapper_poll_device_t* w = (wrapper_poll_device_t*)dev;
-    if (sensor_handle == g_car_scene_handle || sensor_handle == g_car_motion_handle) {
+    if (sensor_handle == g_car_scene_handle ||
+        sensor_handle == g_car_motion_handle ||
+        sensor_handle == g_cct_handle) {
         return -EINVAL;
     }
     if (w->real_dev->config_direct_report) {
@@ -470,19 +571,49 @@ static int wrap_config_direct_report(sensors_poll_device_1_t* dev, int sensor_ha
     return -EINVAL;
 }
 
+static void emit_flush_event(sensors_event_t* ev, int handle) {
+    memset(ev, 0, sizeof(*ev));
+    ev->version          = (int32_t)sizeof(sensors_event_t);
+    ev->sensor           = 0;
+    ev->type             = SENSOR_TYPE_META_DATA;
+    ev->timestamp        = now_boottime_ns();
+    ev->meta_data.what   = META_DATA_FLUSH_COMPLETE;
+    ev->meta_data.sensor = handle;
+}
+
 static int wrap_poll(sensors_poll_device_1_t* dev, sensors_event_t* data, int count) {
     wrapper_poll_device_t* w = (wrapper_poll_device_t*)dev;
     if (count <= 0 || !data) return -EINVAL;
 
-    /* Reserve up to 2 tail slots for synthesized AntiDizzy events when buffer allows */
-    int reserve = (count >= 4) ? 2 : 0;
+    /* Reserve tail slots for synthesized virtual events when buffer allows */
+    int reserve = (count >= 6) ? 3 : ((count >= 4) ? 2 : 0);
     int n = w->real_dev->poll(w->real_dev, data, count - reserve);
     if (n < 0) return n;
 
     pthread_mutex_lock(&g_lock);
-    bool active = w->car_scene_active || w->car_motion_active ||
-                  w->pending_scene_emit || w->pending_flush_scene > 0 ||
-                  w->pending_flush_motion > 0;
+
+    /* Always track latest real LIGHT reading passively (zero overhead) */
+    bool have_light = false;
+    int64_t light_ts = 0;
+    for (int i = 0; i < n; i++) {
+        if (data[i].type == SENSOR_TYPE_LIGHT) {
+            float raw_lux = data[i].data[0];
+            if (raw_lux < 0.0f) raw_lux = 0.0f;
+            if (!w->lux_init) {
+                w->filt_lux = raw_lux;
+                w->lux_init = true;
+            } else {
+                w->filt_lux = 0.70f * w->filt_lux + 0.30f * raw_lux;
+            }
+            light_ts = data[i].timestamp;
+            have_light = true;
+        }
+    }
+
+    bool active = w->car_scene_active || w->car_motion_active || w->cct_active ||
+                  w->pending_scene_emit || w->pending_cct_emit ||
+                  w->pending_flush_scene > 0 || w->pending_flush_motion > 0 ||
+                  w->pending_flush_cct > 0;
     if (!active) {
         pthread_mutex_unlock(&g_lock);
         return n;
@@ -492,26 +623,16 @@ static int wrap_poll(sensors_poll_device_1_t* dev, sensors_event_t* data, int co
 
     /* 1. Flush-complete metadata events if requested */
     while (w->pending_flush_scene > 0 && out < count) {
-        sensors_event_t* ev = &data[out++];
-        memset(ev, 0, sizeof(*ev));
-        ev->version          = (int32_t)sizeof(sensors_event_t);
-        ev->sensor           = 0;
-        ev->type             = SENSOR_TYPE_META_DATA;
-        ev->timestamp        = now_boottime_ns();
-        ev->meta_data.what   = META_DATA_FLUSH_COMPLETE;
-        ev->meta_data.sensor = g_car_scene_handle;
+        emit_flush_event(&data[out++], g_car_scene_handle);
         w->pending_flush_scene--;
     }
     while (w->pending_flush_motion > 0 && out < count) {
-        sensors_event_t* ev = &data[out++];
-        memset(ev, 0, sizeof(*ev));
-        ev->version          = (int32_t)sizeof(sensors_event_t);
-        ev->sensor           = 0;
-        ev->type             = SENSOR_TYPE_META_DATA;
-        ev->timestamp        = now_boottime_ns();
-        ev->meta_data.what   = META_DATA_FLUSH_COMPLETE;
-        ev->meta_data.sensor = g_car_motion_handle;
+        emit_flush_event(&data[out++], g_car_motion_handle);
         w->pending_flush_motion--;
+    }
+    while (w->pending_flush_cct > 0 && out < count) {
+        emit_flush_event(&data[out++], g_cct_handle);
+        w->pending_flush_cct--;
     }
 
     /* 2. Emit CAR_SCENE (33171091) immediately on activation */
@@ -527,38 +648,69 @@ static int wrap_poll(sensors_poll_device_1_t* dev, sensors_event_t* data, int co
         w->pending_scene_emit = false;
     }
 
-    /* 3. Feed real accel/gyro events into AntiDizzy filter */
+    /* 3. Emit virtual CCT (33171001) for Adaptive Tone from real LIGHT events */
+    if (w->cct_active && (have_light || (w->pending_cct_emit && w->lux_init)) && out < count) {
+        int64_t ts = (light_ts > 0) ? light_ts : now_boottime_ns();
+        float lux = w->filt_lux;
+        float cct = lux_to_cct(lux);
+        bool rate_ok = (w->last_cct_ns == 0) || ((ts - w->last_cct_ns) >= 250000000LL);
+        bool changed = w->pending_cct_emit ||
+                       (fabsf(cct - w->last_emitted_cct) >= 35.0f) ||
+                       (fabsf(lux - w->last_emitted_lux) >= 10.0f);
+
+        if (w->pending_cct_emit || (rate_ok && changed)) {
+            sensors_event_t* ev = &data[out++];
+            memset(ev, 0, sizeof(*ev));
+            ev->version   = (int32_t)sizeof(sensors_event_t);
+            ev->sensor    = g_cct_handle;
+            ev->type      = SENSOR_TYPE_CCT;
+            ev->timestamp = ts;
+            ev->data[0]   = cct;      /* Ambient CCT in Kelvin (> 0) */
+            ev->data[7]   = 0.3127f;  /* CIE x fallback */
+            ev->data[8]   = 0.3290f;  /* CIE y fallback */
+            ev->data[9]   = lux;      /* Ambient lux (>= 0) */
+            ev->data[10]  = 1.0f;     /* Confidence: valid (not proximity-blocked) */
+            w->last_emitted_cct = cct;
+            w->last_emitted_lux = lux;
+            w->last_cct_ns      = ts;
+            w->pending_cct_emit = false;
+        }
+    }
+
+    /* 4. Feed real accel/gyro events into AntiDizzy filter */
     bool have_accel = false;
     float last_ax = 0.0f, last_ay = 0.0f, last_az = 9.81f;
     int64_t last_ts = 0;
 
-    for (int i = 0; i < n; i++) {
-        if (data[i].type == SENSOR_TYPE_GYROSCOPE) {
-            w->gyro_x = data[i].data[0];
-            w->gyro_y = data[i].data[1];
-            w->gyro_z = data[i].data[2];
-        } else if (data[i].type == SENSOR_TYPE_ACCELEROMETER) {
-            last_ax = data[i].data[0];
-            last_ay = data[i].data[1];
-            last_az = data[i].data[2];
-            last_ts = data[i].timestamp;
-            have_accel = true;
+    if (w->car_motion_active) {
+        for (int i = 0; i < n; i++) {
+            if (data[i].type == SENSOR_TYPE_GYROSCOPE) {
+                w->gyro_x = data[i].data[0];
+                w->gyro_y = data[i].data[1];
+                w->gyro_z = data[i].data[2];
+            } else if (data[i].type == SENSOR_TYPE_ACCELEROMETER) {
+                last_ax = data[i].data[0];
+                last_ay = data[i].data[1];
+                last_az = data[i].data[2];
+                last_ts = data[i].timestamp;
+                have_accel = true;
 
-            if (!w->grav_init) {
-                w->gx = last_ax;
-                w->gy = last_ay;
-                w->gz = last_az;
-                w->grav_init = true;
-            } else {
-                const float alpha = 0.90f;
-                w->gx = alpha * w->gx + (1.0f - alpha) * last_ax;
-                w->gy = alpha * w->gy + (1.0f - alpha) * last_ay;
-                w->gz = alpha * w->gz + (1.0f - alpha) * last_az;
+                if (!w->grav_init) {
+                    w->gx = last_ax;
+                    w->gy = last_ay;
+                    w->gz = last_az;
+                    w->grav_init = true;
+                } else {
+                    const float alpha = 0.90f;
+                    w->gx = alpha * w->gx + (1.0f - alpha) * last_ax;
+                    w->gy = alpha * w->gy + (1.0f - alpha) * last_ay;
+                    w->gz = alpha * w->gz + (1.0f - alpha) * last_az;
+                }
             }
         }
     }
 
-    /* 4. Emit CAR_MOTION (33171092) at requested cadence */
+    /* 5. Emit CAR_MOTION (33171092) at requested cadence */
     if (w->car_motion_active && have_accel && out < count) {
         int64_t ts = (last_ts > 0) ? last_ts : now_boottime_ns();
         int64_t min_gap = (w->motion_period_ns > 0) ? w->motion_period_ns : 18000000LL;
@@ -640,7 +792,7 @@ static int wrap_open(const struct hw_module_t* module, const char* id,
     w->dev.config_direct_report    = wrap_config_direct_report;
 
     *device = &w->dev.common;
-    LOGI("Opened wrapped sensors device (version=0x%x)", real_hw_dev->version);
+    LOGI("Opened wrapped sensors device v2.2 (version=0x%x)", real_hw_dev->version);
     return 0;
 }
 
@@ -654,7 +806,7 @@ struct sensors_module_t HAL_MODULE_INFO_SYM __attribute__((visibility("default")
         .module_api_version = 1,
         .hal_api_version    = 0,
         .id                 = SENSORS_HARDWARE_MODULE_ID,
-        .name               = "CK8nB Motion Assist Sensors Wrapper",
+        .name               = "CK8nB Motion Assist + Adaptive Tone Sensors Wrapper",
         .author             = "Holycamp / CK8nB ColorOS 17 Port",
         .methods            = &g_module_methods,
         .dso                = NULL,

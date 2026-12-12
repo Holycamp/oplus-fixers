@@ -1,5 +1,5 @@
 #!/bin/bash
-# Cross-compile CK8nB Motion Assist sensors.mt6893.so wrapper (aarch64 API 31).
+# Cross-compile CK8nB Motion Assist + Adaptive Tone sensors.mt6893.so wrapper (aarch64 API 31).
 # Runs on free GitHub Actions ubuntu-latest with zero AOSP sync.
 set -euo pipefail
 cd "$(dirname "$0")"
