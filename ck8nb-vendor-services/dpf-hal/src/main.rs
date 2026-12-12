@@ -580,12 +580,12 @@ fn fod_watch() {
 
                     if is_doze_on {
                         IN_DOZE.store(true, Ordering::SeqCst);
-                        SCREEN_OFF.store(true, Ordering::SeqCst);
+                        SCREEN_OFF.store(true, Ordering::SeqCst); color_feature::notify_screen_off(true);
                     }
 
                     if is_panel_ready {
                         IN_DOZE.store(false, Ordering::SeqCst);
-                        SCREEN_OFF.store(false, Ordering::SeqCst);
+                        SCREEN_OFF.store(false, Ordering::SeqCst); color_feature::notify_screen_off(false);
                         arm();
                         let was_pending = WAKE_PENDING.swap(false, Ordering::SeqCst);
                         if was_pending || (DOWN.load(Ordering::SeqCst) && SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst)) {
@@ -630,9 +630,9 @@ fn fod_watch() {
                             let new_mode = text[i + 4..].trim();
                             let off = !new_mode.contains("TRAN_ACTIVE_MODE");
                             if off {
-                                SCREEN_OFF.store(true, Ordering::SeqCst);
+                                SCREEN_OFF.store(true, Ordering::SeqCst); color_feature::notify_screen_off(true);
                             } else if !IN_DOZE.load(Ordering::SeqCst) {
-                                SCREEN_OFF.store(false, Ordering::SeqCst);
+                                SCREEN_OFF.store(false, Ordering::SeqCst); color_feature::notify_screen_off(false);
                                 arm();
                                 if !SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst)
                                     && WAKE_PENDING.swap(false, Ordering::SeqCst)

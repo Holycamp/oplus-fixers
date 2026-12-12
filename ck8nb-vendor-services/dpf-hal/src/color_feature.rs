@@ -7,8 +7,8 @@ use crate::logging;
 use rsbinder::{BinderResult, Interface};
 use std::fs;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex};
 
 pub const SERVICE_NAME: &str =
     "vendor.oplus.hardware.displaycolorfeature.IDisplayColorFeature/default";
@@ -16,6 +16,29 @@ pub const SERVICE_NAME: &str =
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static LAST_GF_MODE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 static TRANSFORM_LOCK: Mutex<()> = Mutex::new(());
+static GF_SCREEN_STATE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+static GF_ACTIVE_FD: AtomicI32 = AtomicI32::new(-1);
+
+/// Called by `main.rs` when display enters/exits screen-off so the `system_server`
+/// logdr watcher closes its socket and sleeps with 0 wakeups while the screen is off.
+pub fn notify_screen_off(screen_off: bool) {
+    let (lock, cvar) = &GF_SCREEN_STATE;
+    let mut off = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if *off == screen_off {
+        return;
+    }
+    *off = screen_off;
+    if screen_off {
+        let fd = GF_ACTIVE_FD.load(Ordering::SeqCst);
+        if fd >= 0 {
+            unsafe {
+                libc::shutdown(fd, libc::SHUT_RDWR);
+            }
+        }
+    } else {
+        cvar.notify_all();
+    }
+}
 
 pub struct Dcf;
 
@@ -460,6 +483,13 @@ fn parse_game_filter_mode(pkt: &[u8]) -> Option<i32> {
 pub fn start_game_filter_watch() {
     let mut buf = vec![0u8; 8192];
     loop {
+        {
+            let (lock, cvar) = &GF_SCREEN_STATE;
+            let mut off = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while *off {
+                off = cvar.wait(off).unwrap_or_else(|e| e.into_inner());
+            }
+        }
         let Some(ss_pid) = find_system_server_pid() else {
             std::thread::sleep(std::time::Duration::from_secs(2));
             continue;
@@ -468,6 +498,7 @@ pub fn start_game_filter_watch() {
             std::thread::sleep(std::time::Duration::from_secs(5));
             continue;
         };
+        GF_ACTIVE_FD.store(fd, Ordering::SeqCst);
         logging::info(&format!(
             "gf2: game_filter_watch active (system lids=3, system_server pid={ss_pid})"
         ));
@@ -477,11 +508,18 @@ pub fn start_game_filter_watch() {
                 break;
             }
             let pkt = &buf[..n as usize];
-            if let Some(mode) = parse_game_filter_mode(pkt) {
-                apply_game_filter_mode(mode);
+            if pkt.len() >= 32 {
+                if let Some(mode) = parse_game_filter_mode(pkt) {
+                    apply_game_filter_mode(mode);
+                }
             }
         }
+        GF_ACTIVE_FD.store(-1, Ordering::SeqCst);
         unsafe { libc::close(fd) };
-        std::thread::sleep(std::time::Duration::from_secs(2));
+        // If exited due to screen-off, loop straight back to Condvar::wait without extra sleep
+        let is_off = *GF_SCREEN_STATE.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_off {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
     }
 }

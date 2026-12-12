@@ -24,8 +24,8 @@ const SERVICE_NAME: &str = "vendor.oplus.hardware.charger.ICharger/default";
 const INTERFACE_VERSION: i32 = 12;
 const INTERFACE_HASH: &str = "046dfc7a9ca30bfca848ced6e9474f47437b0db7";
 
-const TRANSACTION_GET_INTERFACE_VERSION: TransactionCode = 0x00ff_fffe;
-const TRANSACTION_GET_INTERFACE_HASH: TransactionCode = 0x00ff_fffd;
+const TRANSACTION_GET_INTERFACE_VERSION: TransactionCode = 0x00ff_ffff;
+const TRANSACTION_GET_INTERFACE_HASH: TransactionCode = 0x00ff_fffe;
 const TX_INTERFACE: TransactionCode = 0x5f4e_5446; // INTERFACE_TRANSACTION ('_NTF')
 const LAST_USER_TX: TransactionCode = 0x00ff_fff0;
 
