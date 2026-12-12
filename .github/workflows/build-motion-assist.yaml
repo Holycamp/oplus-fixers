@@ -1,0 +1,77 @@
+name: 7. Build Motion Assist SubHAL (AntiDizzy)
+
+on:
+  push:
+    paths:
+      - "ck8nb-vendor-services/antidizzy-subhal/**"
+      - ".github/workflows/build-antidizzy-subhal.yml"
+  workflow_dispatch:
+
+jobs:
+  build-antidizzy:
+    # Requires >=150 GB free disk for LineageOS 19.1 (Android 12.1 / VNDK 31) Soong build.
+    # Free ubuntu-latest (~14-35 GB) will OOM/ENOSPC; use a self-hosted runner or larger runner.
+    runs-on: self-hosted
+    env:
+      AOSP_DIR: ${{ github.workspace }}/../aosp12-vndk31
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies & repo tool
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential ccache curl flex g++-multilib \
+            gcc-multilib git gnupg gperf imagemagick lib32ncurses5-dev lib32readline-dev \
+            lib32z1-dev liblz4-tool libncurses5 libncurses5-dev libsdl1.2-dev libssl-dev \
+            libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools xsltproc \
+            zip zlib1g-dev python-is-python3
+          mkdir -p "$HOME/.local/bin"
+          if [ ! -x "$HOME/.local/bin/repo" ]; then
+            curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/.local/bin/repo"
+            chmod +x "$HOME/.local/bin/repo"
+          fi
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Sync LineageOS 19.1 (Android 12.1 / VNDK 31)
+        run: |
+          mkdir -p "$AOSP_DIR"
+          cd "$AOSP_DIR"
+          git config --global user.name "oplus-fixers-bot"
+          git config --global user.email "bot@users.noreply.github.com"
+          if [ ! -d ".repo" ]; then
+            repo init -u https://github.com/LineageOS/android.git -b lineage-19.1 --depth=1 --git-lfs
+          fi
+          repo sync -c --no-clone-bundle --no-tags --optimized-fetch --prune -j"$(nproc)"
+
+      - name: Copy antidizzy-subhal into tree & build sensors.ck8nb_antidizzy
+        shell: bash
+        run: |
+          rm -rf "$AOSP_DIR/vendor/ck8nb/antidizzy-subhal"
+          mkdir -p "$AOSP_DIR/vendor/ck8nb/antidizzy-subhal"
+          cp -r ck8nb-vendor-services/antidizzy-subhal/. "$AOSP_DIR/vendor/ck8nb/antidizzy-subhal/"
+          cd "$AOSP_DIR"
+          set +u
+          source build/envsetup.sh
+          lunch aosp_arm64-userdebug
+          m -j"$(nproc)" sensors.ck8nb_antidizzy
+
+      - name: Verify ABI & Stage /vendor/ package
+        run: |
+          SO_PATH="$AOSP_DIR/out/target/product/generic_arm64/vendor/lib64/hw/sensors.ck8nb_antidizzy.so"
+          if [ ! -f "$SO_PATH" ]; then
+            SO_PATH=$(find "$AOSP_DIR/out/target/product" -path "*/vendor/lib64/sensors.ck8nb_antidizzy.so" -o -path "*/vendor/lib64/hw/sensors.ck8nb_antidizzy.so" | head -n 1)
+          fi
+          test -f "$SO_PATH"
+          readelf -sW "$SO_PATH" | grep sensorsHalGetSubHal
+          readelf -d "$SO_PATH" | grep NEEDED
+
+          mkdir -p dist/vendor/lib64/hw dist/vendor/etc/sensors
+          cp "$SO_PATH" dist/vendor/lib64/hw/sensors.ck8nb_antidizzy.so
+          cp ck8nb-vendor-services/antidizzy-subhal/vendor/etc/sensors/hals.conf dist/vendor/etc/sensors/hals.conf
+          chmod 0644 dist/vendor/lib64/hw/sensors.ck8nb_antidizzy.so dist/vendor/etc/sensors/hals.conf
+          find dist -type f -exec ls -lh {} +
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ck8nb-antidizzy-subhal
+          path: dist/
