@@ -1,5 +1,5 @@
 [package]
-name = "ck8nb-urcc-hal"
+name = "vendor-oplus-urcc-service"
 version = "3.1.1"
 edition = "2021"
 
@@ -10,3 +10,10 @@ path = "src/main.rs"
 [dependencies]
 rsbinder = "0.13"
 libc = "0.2"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

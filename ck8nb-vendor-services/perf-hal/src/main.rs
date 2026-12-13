@@ -188,7 +188,7 @@ impl rsbinder::Remotable for PerfService {
 }
 
 fn main() {
-    log_info("OplusPerfHal (IPerformance V3 v2.4.2 smoothed CPU % + MT6891 PPM efficiency) starting");
+    log_info("performance service starting");
     // Apply proven MT6891 PPM efficiency ceiling once at boot (delayed 20s so boot completes at full speed)
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_secs(20));

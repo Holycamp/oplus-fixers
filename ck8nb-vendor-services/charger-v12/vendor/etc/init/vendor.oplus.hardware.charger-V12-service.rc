@@ -1,5 +1,4 @@
 on post-fs-data
-    # Transsion CK8nB (Tecno Camon 20s Pro 5G / Dimensity 8020 MT6891 33W) hardware charger & bypass nodes
     chown system system /sys/devices/platform/charger/bypass_charger
     chmod 0666 /sys/devices/platform/charger/bypass_charger
     chown system system /sys/devices/platform/mtk_charger/bypass_charger
@@ -17,7 +16,6 @@ on post-fs-data
     chown system system /sys/devices/platform/charger/Charger_Type
     chmod 0664 /sys/devices/platform/charger/Charger_Type
 
-    # Standard MT6891 power_supply nodes read/written by vendor.oplus.hardware.charger-V12-service
     chown system system /sys/class/power_supply/battery/input_suspend
     chmod 0666 /sys/class/power_supply/battery/input_suspend
     chown system system /sys/class/power_supply/battery/charge_control_limit
@@ -34,14 +32,12 @@ on post-fs-data
     chmod 0664 /sys/class/power_supply/battery/current_now
     chmod 0664 /sys/class/power_supply/battery/temp
 
-    # Oplus virtual charger path permissions (if present on kernel/ramdisk)
     chown system system /sys/class/oplus_chg/battery/mmi_charging_enable
     chmod 0666 /sys/class/oplus_chg/battery/mmi_charging_enable
     chown system system /sys/class/oplus_chg/battery/bcc_current
     chmod 0666 /sys/class/oplus_chg/battery/bcc_current
 
 on property:sys.boot_completed=1
-    # Ensure bypass charging starts disabled on clean boot unless requested by ColorOS Game Space / Battery UI
     write /sys/devices/platform/charger/bypass_charger 0
     write /sys/devices/platform/mtk_charger/bypass_charger 0
 

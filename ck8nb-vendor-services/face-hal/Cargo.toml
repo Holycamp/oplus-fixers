@@ -1,10 +1,10 @@
 [package]
-name = "ck8nb-face-hal"
-version = "0.4.0"
+name = "android-face-hal"
+version = "1.0.0"
 edition = "2021"
 
 [[bin]]
-name = "ck8nb-face-hal"
+name = "android-face-hal"
 path = "src/main.rs"
 
 [dependencies]
@@ -14,3 +14,10 @@ tract-onnx = "0.23"
 
 [build-dependencies]
 rsbinder-aidl = "0.13"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

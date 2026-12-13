@@ -1,6 +1,6 @@
 //! Standalone 64-bit Dual-Neural AIDL Face HAL (v5 - SFace + MiniFASNetV2 Anti-Spoofing).
 //! - Zero SenseTime blobs, zero `license.lic`, zero APK patches.
-//! - Uses `/vendor/etc/ck8nb_face/sface.onnx` (128-D deep identity) + `liveness.onnx` (anti-photo/screen).
+//! - Uses `/vendor/etc/face_models/sface.onnx` (128-D deep identity) + `liveness.onnx` (anti-photo/screen).
 //! - Multi-face (up to 5 faces), serialized camera handoff + retry, live ColorOS previewSurface,
 //!   blur rejection, and 2-consecutive-frame live confirmation.
 
@@ -74,7 +74,7 @@ pub fn log_info(msg: &str) {
         unsafe {
             __android_log_write(
                 ANDROID_LOG_INFO,
-                b"Ck8nbFaceHal\0".as_ptr() as *const _,
+                b"BiometricsFace\0".as_ptr() as *const _,
                 c.as_ptr(),
             );
         }
@@ -86,7 +86,7 @@ pub fn log_err(msg: &str) {
         unsafe {
             __android_log_write(
                 ANDROID_LOG_ERROR,
-                b"Ck8nbFaceHal\0".as_ptr() as *const _,
+                b"BiometricsFace\0".as_ptr() as *const _,
                 c.as_ptr(),
             );
         }
@@ -215,7 +215,7 @@ impl ISession for FaceSession {
         *ACTIVE_STOP.lock().unwrap() = Some(stop.clone());
 
         if !init_neural_models() {
-            log_err("enroll aborted: /vendor/etc/ck8nb_face/sface.onnx not loaded");
+            log_err("enroll aborted: /vendor/etc/face_models/sface.onnx not loaded");
             let _ = self.cb.onError(FaceError::HW_UNAVAILABLE, 0);
             return Ok(BnCancellationSignal::new_binder(CancelSignal { stop }));
         }
@@ -608,7 +608,7 @@ impl IFace for FaceHal {
 }
 
 fn main() {
-    log_info("Ck8nbFaceHal v5 starting (SFace + MiniFASNetV2 Anti-Spoofing AIDL Face HAL, lazy model load)");
+    log_info("face service starting");
     if let Err(e) = ProcessState::init_default() {
         log_err(&format!("binder init failed: {e:?}"));
         std::process::exit(1);

@@ -1,5 +1,4 @@
-//! Zero-Poll, 1.5s-Cached Rust AIDL HAL for ColorOS 17 `vendor.oplus.hardware.charger.ICharger/default` (V12)
-//! Target Device: Tecno Camon 20s Pro 5G (CK8nB / Dimensity 8020 MT6891 / 33W SuperVOOC)
+//! AIDL HAL for `vendor.oplus.hardware.charger.ICharger/default` (V12)
 //!
 //! Power & Thermal Improvements over `tran-chg-worker` polling HAL:
 //! - ZERO background polling threads (0 wakeups/sec while idle; eliminates 94/sec unplugged wakeups & mt635x-auxadc storms).
@@ -288,6 +287,24 @@ fn build_exchange_mesg() -> String {
     )
 }
 
+fn read_bat_status() -> String {
+    match fs::read_to_string(PATH_BAT_STATUS) {
+        Ok(s) if !s.trim().is_empty() => s.trim().to_string(),
+        _ => {
+            if is_charger_online() {
+                "Charging".to_string()
+            } else {
+                "Discharging".to_string()
+            }
+        }
+    }
+}
+
+fn is_fast_charging_now() -> bool {
+    let s = get_snapshot();
+    s.online && s.fast_chg
+}
+
 struct ChargerBinderService;
 impl Interface for ChargerBinderService {}
 
@@ -331,30 +348,40 @@ impl rsbinder::Remotable for ChargerBinderService {
         let method_id = (code - FIRST_CALL_TRANSACTION) + 1;
 
         match method_id {
-            // --- String-returning transactions (exact 26 codes in ICharger V12) ---
-            8 | 13 | 15 | 17 | 23 | 50 | 51 | 52 | 53 | 56 | 67 | 73 | 109 | 110 | 113 | 114 => {
+            // --- Verified String-returning transactions (ICharger V12 AIDL) ---
+            8 | 13 | 15 | 17 | 23 | 50 | 51 | 52 | 53 | 56 | 67 | 73
+            | 109 | 110 | 113 | 114 | 130 | 131 | 132 | 133 | 134 => {
                 reply_ok_str(reply, "")
             }
             38 => {
-                let s = if is_charger_online() { "Fast" } else { "Unknown" };
-                reply_ok_str(reply, s)
+                // getPsyBatteryStatus() -> String
+                reply_ok_str(reply, &read_bat_status())
             }
             55 => reply_ok_str(reply, "0"),
-            59 => reply_ok_str(reply, "mtk_gauge"),
+            59 => {
+                // getUisohDebugParameterInfo() -> String
+                reply_ok_str(reply, &build_soh_mesg())
+            }
             76 => {
-                // UI Decimal SOC: "0,0" when offline, "5000+0" when charging
+                // healthd_update_ui_soc_decimal() -> String
                 let s = if is_charger_online() { "5000+0" } else { "0,0" };
                 reply_ok_str(reply, s)
             }
-            79 => reply_ok_str(reply, "Li-ion"),
-            108 => reply_ok_str(reply, "unsupported"),
-            125 | 126 => reply_ok_str(reply, &build_exchange_mesg()),
+            79 | 126 => {
+                // queryChargeInfo() / getBattGaugeInfo() -> String
+                reply_ok_str(reply, &build_exchange_mesg())
+            }
+            125 => {
+                // getPsyBatterySN() -> String
+                reply_ok_str(reply, "0000000000000000")
+            }
             128 => {
                 // getChgConfig(int cmd, String arg1, int arg2) -> String
                 let cmd: i32 = data.read().unwrap_or(0);
                 let arg1: String = data.read().unwrap_or_default();
                 let _arg2: i32 = data.read().unwrap_or(0);
                 let online = is_charger_online();
+                let fast = is_fast_charging_now();
 
                 if arg1.contains("Update") || cmd == 30 {
                     return reply_ok_str(reply, &build_json_update());
@@ -364,95 +391,93 @@ impl rsbinder::Remotable for ChargerBinderService {
                     1 | 2 | 3 | 4 => if online { "68" } else { "0" },
                     5 => if online { "34" } else { "0" },
                     6 | 40 => "1",
-                    31 => "0", // 0 = chargerInfoUpdateSupported (OplusBatteryService calls getDataFromHalByUpdate; 1 triggers "unknown error"!)
+                    31 => "0", // 0 = chargerInfoUpdateSupported (calls getDataFromHalByUpdate)
                     14 => "0,0,0",
-                    20 => if online { "33" } else { "0" },
+                    20 => if fast { "33" } else { "0" },
                     21 => return reply_ok_str(reply, &build_soh_mesg()),
                     24 | 25 | 26 | 33 => if get_bypass_state() { "1" } else { "0" },
                     _ => "0",
                 };
                 reply_ok_str(reply, out)
             }
-            130 => {
-                // getChgSwitch(int cmd) -> String
-                let _cmd: i32 = data.read().unwrap_or(0);
-                let s = if get_bypass_state() { "1" } else { "0" };
-                reply_ok_str(reply, s)
-            }
 
-            // --- Critical Battery Health / Authentication Getters (Prevent "Battery Error") ---
+            // --- Verified int-returning getters (ICharger V12 AIDL) ---
             5 | 30 => {
-                // mmi_charging_enable: 1 when normal charging enabled, 0 when bypass active
-                let v = if get_bypass_state() { 0 } else { 1 };
-                reply_ok_i32(reply, v)
-            }
-            6 | 9 | 11 | 24 | 26 | 37 => {
-                // battery_authenticate = 1, battery_status = 1, uisoh_is_100 = 1, fast_chg_support = 1
+                // getBattAuthenticate() / getPsyBatteryHmac()
                 reply_ok_i32(reply, 1)
             }
-            35 => {
-                // battery_fcc / design_capacity in mAh (5000 mAh on CK8nB)
-                reply_ok_i32(reply, 5000)
+            6 | 11 | 24 => {
+                // getBattPPSChgIng() / getBattVoocChgIng() / getFastCharge()
+                reply_ok_i32(reply, if is_fast_charging_now() { 1 } else { 0 })
             }
-            48 | 68 => {
-                // battery_uisoh = 100, battery_realsoh = 100
-                reply_ok_i32(reply, 100)
+            7 => {
+                // getBattPPSChgPower()
+                reply_ok_i32(reply, if is_fast_charging_now() { 33 } else { 0 })
             }
-
-            // --- Dynamic Power / Telemetry Getters ---
-            7 | 63 => {
-                let bcc = if is_charger_online() { 68 } else { 0 };
-                reply_ok_i32(reply, bcc)
+            9 | 32 | 36 | 37 => {
+                // getBattShortIcOtpStatus / getPsyBatteryNotify / getPsyBatteryShortFeature / getPsyBatteryShortStatus
+                reply_ok_i32(reply, 0)
             }
             12 => {
-                let onl = if is_charger_online() { 1 } else { 0 };
-                reply_ok_i32(reply, onl)
+                // getBatteryVoltageNow()
+                reply_ok_i32(reply, get_voltage_mv())
+            }
+            26 | 48 => {
+                // getPsyAcOnline() / getPsyUsbOnline()
+                reply_ok_i32(reply, if is_charger_online() { 1 } else { 0 })
             }
             27 => {
-                let usb_ma = if is_charger_online() { 3000 } else { 0 };
-                reply_ok_i32(reply, usb_ma)
+                // getPsyBatteryCC() (cycle count)
+                reply_ok_i32(reply, read_sysfs_i32(PATH_CYCLE_COUNT, 0).max(0))
             }
-            28 => reply_ok_i32(reply, get_current_ma()),
+            28 => {
+                // getPsyBatteryCurrentNow()
+                reply_ok_i32(reply, get_current_ma())
+            }
             29 => {
+                // getPsyBatteryFcc() (mAh)
+                reply_ok_i32(reply, 5000)
+            }
+            31 => {
+                // getPsyBatteryLevel()
+                reply_ok_i32(reply, read_sysfs_i32(PATH_BAT_CAPACITY, 50).clamp(0, 100))
+            }
+            35 => {
+                // getPsyBatteryRm() (mAh)
                 let cap = read_sysfs_i32(PATH_BAT_CAPACITY, 50).clamp(0, 100);
                 reply_ok_i32(reply, cap * 50)
             }
-            31 | 64 => {
-                let pwr = if is_charger_online() { 33 } else { 0 };
-                reply_ok_i32(reply, pwr)
+            39 => {
+                // getPsyBatteryTemp()
+                reply_ok_i32(reply, read_sysfs_i32(PATH_BAT_TEMP, 300))
             }
-            39 | 40 | 41 => reply_ok_i32(reply, read_sysfs_i32(PATH_BAT_TEMP, 300)),
-            42 | 60 => reply_ok_i32(reply, read_sysfs_i32(PATH_BAT_CAPACITY, 50)),
-            45 => reply_ok_i32(reply, get_voltage_mv()),
-            47 | 66 => {
-                let vooc = if is_charger_online() { 1 } else { 0 };
-                reply_ok_i32(reply, vooc)
+            40 | 41 => {
+                // getPsyChargeTech() / getPsyFastChgType() (3 = SuperVOOC)
+                reply_ok_i32(reply, if is_fast_charging_now() { 3 } else { 0 })
+            }
+            42 | 60 => {
+                // getPsyInputCurrent() / getUsbInputCurrentNow()
+                reply_ok_i32(reply, if is_charger_online() { 3000 } else { 0 })
             }
             58 => {
-                let byp = if get_bypass_state() { 1 } else { 0 };
-                reply_ok_i32(reply, byp)
-            }
-            75 => {
-                // usb_fast_chg_type: 3 = SuperVOOC
-                let t = if is_charger_online() { 3 } else { 0 };
-                reply_ok_i32(reply, t)
+                // getUIsohValue() -> Battery Health %
+                reply_ok_i32(reply, 100)
             }
 
-            // --- Bypass Charging & Config Setters ---
+            // --- Verified setters (ICharger V12 AIDL) ---
             78 => {
-                // setChargeStopThreshold(int level)
-                let level: i32 = data.read().unwrap_or(0);
-                if level == 1 {
-                    set_bypass_state(true);
-                } else if level >= 100 || level == 0 {
-                    set_bypass_state(false);
-                }
+                // notifyScreenStatus(int status) -> no-op
                 reply_ok_i32(reply, 0)
             }
-            120 | 121 => {
-                // setBypassCharge(String val)
+            90 => {
+                // setPsyMmiChgEn(String val) -> "0" enables bypass, "1" resumes charging
                 let val: String = data.read().unwrap_or_default();
-                set_bypass_state(parse_enable_str(&val));
+                let t = val.trim();
+                if t == "0" || t.eq_ignore_ascii_case("false") {
+                    set_bypass_state(true);
+                } else if t == "1" || t.eq_ignore_ascii_case("true") {
+                    set_bypass_state(false);
+                }
                 reply_ok_i32(reply, 0)
             }
             127 => {
@@ -464,23 +489,11 @@ impl rsbinder::Remotable for ChargerBinderService {
 
                 match cmd {
                     24 | 25 | 26 | 33 => set_bypass_state(enable),
-                    5 => set_bypass_state(!enable), // cmd 5 is mmi_charging_enable (0 = bypass on)
+                    5 => set_bypass_state(!enable),
                     7 => {
                         let _ = write_sysfs_str(PATH_BCC_CURRENT, arg1.trim());
                     }
                     _ => {}
-                }
-                reply_ok_i32(reply, 0)
-            }
-            129 => {
-                // setChgSwitch(int cmd, String arg1, bool enable) -> int
-                let cmd: i32 = data.read().unwrap_or(0);
-                let arg1: String = data.read().unwrap_or_default();
-                let enable_flag: i32 = data.read().unwrap_or(0);
-                let enable = parse_enable_str(&arg1) || enable_flag != 0;
-                // Only bypass cmds (same set as setChgConfig); other switches must not stop charging.
-                if matches!(cmd, 24 | 25 | 26 | 33) {
-                    set_bypass_state(enable);
                 }
                 reply_ok_i32(reply, 0)
             }
@@ -495,7 +508,7 @@ impl rsbinder::Remotable for ChargerBinderService {
 }
 
 fn main() {
-    log_info("OplusChargerV12 (Zero-Poll + 1.5s Cache + 33W SuperVOOC) starting");
+    log_info("charger service starting");
     for &p in BYPASS_PATHS {
         let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o666));
     }
