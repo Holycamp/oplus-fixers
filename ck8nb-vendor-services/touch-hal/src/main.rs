@@ -158,6 +158,24 @@ fn arm_aod_touch_fast() -> bool {
     fs::write(GESTURE_FN, "cc1").is_ok()
 }
 
+fn parse_touch_enable(info: &str) -> bool {
+    let t = info.trim();
+    !(t == "0"
+        || t.eq_ignore_ascii_case("false")
+        || t.eq_ignore_ascii_case("off")
+        || t.eq_ignore_ascii_case("disable"))
+}
+
+fn set_dt2w_enabled(enable: bool) -> bool {
+    if enable {
+        arm_aod_touch_fast()
+    } else {
+        DT2W.store(false, Ordering::Relaxed);
+        let _ = fs::write(GESTURE_FN, "fp1");
+        fs::write(GESTURE_FN, "cc0").is_ok()
+    }
+}
+
 struct TouchHal;
 impl Interface for TouchHal {}
 
@@ -191,9 +209,12 @@ impl IOplusTouch for TouchHal {
         Ok(v)
     }
 
-    fn touchWriteNodeFile(&self, _d: i32, flag: i32, _info: &str) -> BinderResult<i32> {
+    fn touchWriteNodeFile(&self, _d: i32, flag: i32, info: &str) -> BinderResult<i32> {
         match flag {
-            NODE_DOUBLE_TAP | NODE_DOUBLE_TAP_INDEP | NODE_SINGLE_TAP => {
+            NODE_DOUBLE_TAP | NODE_DOUBLE_TAP_INDEP => {
+                Ok(if set_dt2w_enabled(parse_touch_enable(info)) { 0 } else { -1 })
+            }
+            NODE_SINGLE_TAP => {
                 Ok(if arm_aod_touch_fast() { 0 } else { -1 })
             }
             _ => Ok(0),
@@ -204,9 +225,15 @@ impl IOplusTouch for TouchHal {
         Ok(0)
     }
 
-    fn touchWriteNodeFileOneWay(&self, _d: i32, flag: i32, _info: &str) -> BinderResult<()> {
-        if matches!(flag, NODE_DOUBLE_TAP | NODE_DOUBLE_TAP_INDEP | NODE_SINGLE_TAP) {
-            let _ = arm_aod_touch_fast();
+    fn touchWriteNodeFileOneWay(&self, _d: i32, flag: i32, info: &str) -> BinderResult<()> {
+        match flag {
+            NODE_DOUBLE_TAP | NODE_DOUBLE_TAP_INDEP => {
+                let _ = set_dt2w_enabled(parse_touch_enable(info));
+            }
+            NODE_SINGLE_TAP => {
+                let _ = arm_aod_touch_fast();
+            }
+            _ => {}
         }
         Ok(())
     }

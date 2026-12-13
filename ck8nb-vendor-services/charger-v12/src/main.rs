@@ -58,6 +58,8 @@ static BYPASS_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 const PATH_USB_TYPE: &str = "/sys/class/power_supply/usb/type";
 const PATH_INPUT_LIMIT: &str = "/sys/class/power_supply/mtk-master-charger/input_current_limit";
+const PATH_FAST_CHG_IND: &str = "/sys/devices/platform/charger/fast_chg_indicator";
+const PATH_PUMP_EXPRESS: &str = "/sys/devices/platform/charger/Pump_Express";
 const PATH_CYCLE_COUNT: &str = "/sys/class/power_supply/battery/cycle_count";
 const PATH_CHARGE_FULL: &str = "/sys/class/power_supply/battery/charge_full";
 
@@ -155,7 +157,9 @@ fn read_snapshot_fresh() -> ChgSnapshot {
     let mut fast_chg = false;
     if online {
         let ilim = read_sysfs_i32(PATH_INPUT_LIMIT, 0);
-        if ilim >= 1_500_000 || cur_ma >= 1200 {
+        let fast_ind = read_sysfs_i32(PATH_FAST_CHG_IND, 0);
+        let pe_ind = read_sysfs_i32(PATH_PUMP_EXPRESS, 0);
+        if ilim >= 1_500_000 || cur_ma >= 1200 || fast_ind > 0 || pe_ind > 0 {
             fast_chg = true;
         } else if let Ok(ut) = fs::read_to_string(PATH_USB_TYPE) {
             let u = ut.to_ascii_uppercase();
@@ -359,7 +363,8 @@ impl rsbinder::Remotable for ChargerBinderService {
                     0 => if online { "1" } else { "0" },
                     1 | 2 | 3 | 4 => if online { "68" } else { "0" },
                     5 => if online { "34" } else { "0" },
-                    6 | 31 | 40 => "1",
+                    6 | 40 => "1",
+                    31 => "0", // 0 = chargerInfoUpdateSupported (OplusBatteryService calls getDataFromHalByUpdate; 1 triggers "unknown error"!)
                     14 => "0,0,0",
                     20 => if online { "33" } else { "0" },
                     21 => return reply_ok_str(reply, &build_soh_mesg()),

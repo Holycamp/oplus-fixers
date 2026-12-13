@@ -1,0 +1,10 @@
+on post-fs-data
+    chown system system /proc/gesture_function
+    chmod 0666 /proc/gesture_function
+
+service vendor.oplus.touch-V2 /vendor/bin/hw/vendor-oplus-hardware-touch-V2-service
+    class hal
+    user root
+    group root system
+    seclabel u:r:hal_allocator_default:s0
+    restart_period 5

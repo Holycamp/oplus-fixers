@@ -595,6 +595,11 @@ impl IFace for FaceHal {
         log_info(&format!("IFace::createSession sensor={sensorId} user={userId}"));
         let dir = format!("/data/vendor_de/{userId}/facedata");
         let _ = std::fs::create_dir_all(&dir);
+        if !list_enrolled_ids(userId).is_empty() {
+            std::thread::spawn(|| {
+                let _ = init_neural_models();
+            });
+        }
         Ok(BnSession::new_binder(FaceSession {
             user_id: userId,
             cb: cb.clone(),
@@ -603,10 +608,7 @@ impl IFace for FaceHal {
 }
 
 fn main() {
-    log_info("Ck8nbFaceHal v5 starting (SFace + MiniFASNetV2 Anti-Spoofing AIDL Face HAL)");
-    std::thread::spawn(|| {
-        let _ = init_neural_models();
-    });
+    log_info("Ck8nbFaceHal v5 starting (SFace + MiniFASNetV2 Anti-Spoofing AIDL Face HAL, lazy model load)");
     if let Err(e) = ProcessState::init_default() {
         log_err(&format!("binder init failed: {e:?}"));
         std::process::exit(1);
