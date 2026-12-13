@@ -40,6 +40,7 @@ jobs:
           else
             cp ck8nb-vendor-services/charger-v12/target/aarch64-linux-android/release/vendor-oplus-charger-v12 dist/vendor/bin/hw/vendor.oplus.hardware.charger-V12-service
           fi
+          cp -r ck8nb-vendor-services/charger-v12/vendor/. dist/vendor/ 2>/dev/null || true
           chmod 0755 dist/vendor/bin/hw/*
           ls -lh dist/vendor/bin/hw/
 

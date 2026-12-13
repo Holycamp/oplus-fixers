@@ -61,6 +61,9 @@ const PATH_FAST_CHG_IND: &str = "/sys/devices/platform/charger/fast_chg_indicato
 const PATH_PUMP_EXPRESS: &str = "/sys/devices/platform/charger/Pump_Express";
 const PATH_CYCLE_COUNT: &str = "/sys/class/power_supply/battery/cycle_count";
 const PATH_CHARGE_FULL: &str = "/sys/class/power_supply/battery/charge_full";
+const PATH_TRAN_CYCLE: &str = "/sys/class/power_supply/tran-auto-test/bat_cycle";
+const PATH_TRAN_QMAX: &str = "/sys/class/power_supply/tran-auto-test/qmax";
+const PATH_TRAN_TA_POWER: &str = "/sys/class/power_supply/tran-auto-test/ta_power";
 
 #[derive(Clone, Copy)]
 struct ChgSnapshot {
@@ -73,6 +76,8 @@ struct ChgSnapshot {
     bypass: bool,
     cycle: i32,
     fcc_mah: i32,
+    soh: i32,
+    ta_power: i32,
 }
 
 static SNAPSHOT_CACHE: Mutex<Option<(Instant, ChgSnapshot)>> = Mutex::new(None);
@@ -167,14 +172,31 @@ fn read_snapshot_fresh() -> ChgSnapshot {
             }
         }
     }
-    let cycle = read_sysfs_i32(PATH_CYCLE_COUNT, 0).max(0);
-    let mut fcc_mah = read_sysfs_i32(PATH_CHARGE_FULL, 5000);
-    if fcc_mah > 100_000 {
-        fcc_mah /= 1000;
+    let mut cycle = read_sysfs_i32(PATH_TRAN_CYCLE, -1);
+    if cycle < 0 {
+        cycle = read_sysfs_i32(PATH_CYCLE_COUNT, 0).max(0);
+    }
+    let mut fcc_mah = read_sysfs_i32(PATH_TRAN_QMAX, -1);
+    if !(2000..=10000).contains(&fcc_mah) {
+        fcc_mah = read_sysfs_i32(PATH_CHARGE_FULL, 5000);
+        if fcc_mah > 100_000 {
+            fcc_mah /= 1000;
+        }
     }
     if !(2000..=10000).contains(&fcc_mah) {
         fcc_mah = 5000;
     }
+    let soh = ((fcc_mah * 100 + 2500) / 5000).clamp(1, 100);
+    let raw_ta_power = read_sysfs_i32(PATH_TRAN_TA_POWER, 0);
+    let ta_power = if online && fast_chg {
+        if raw_ta_power > 0 { raw_ta_power.clamp(10, 100) } else { 33 }
+    } else if online && raw_ta_power > 0 {
+        raw_ta_power.clamp(5, 100)
+    } else if online {
+        5
+    } else {
+        0
+    };
     ChgSnapshot {
         cap,
         vol_mv,
@@ -185,6 +207,8 @@ fn read_snapshot_fresh() -> ChgSnapshot {
         bypass,
         cycle,
         fcc_mah,
+        soh,
+        ta_power,
     }
 }
 
@@ -251,12 +275,12 @@ fn build_json_update() -> String {
     let rm = s.cap * 50;
     let bypass = if s.bypass { 1 } else { 0 };
     let icon = if s.fast_chg { 3 } else { 0 };
-    let power = if s.fast_chg { 33 } else if s.online { 5 } else { 0 };
+    let power = s.ta_power;
     let fast = if s.fast_chg { 1 } else { 0 };
 
     format!(
-        "{{\"Update\":{{\"uiIconType\":{},\"uiPower\":{},\"cpaPower\":{},\"fastCharge\":{},\"isSupportSpeedCharge\":1,\"ppsCharging\":{},\"ppsChargePower\":{},\"bypassChgStatus\":{},\"notifyCode\":0,\"batteryRm\":{},\"batteryFcc\":5000,\"chargeTimeRemaining\":0,\"otgOnline\":0,\"usbStatus\":0,\"shortCHwStatus\":0,\"shortIcOtpStatus\":0,\"bmsStatus\":0}}}}",
-        icon, power, power, fast, fast, power, bypass, rm
+        "{{\"Update\":{{\"uiIconType\":{},\"uiPower\":{},\"cpaPower\":{},\"fastCharge\":{},\"isSupportSpeedCharge\":1,\"ppsCharging\":{},\"ppsChargePower\":{},\"bypassChgStatus\":{},\"notifyCode\":0,\"batteryRm\":{},\"batteryFcc\":{},\"chargeTimeRemaining\":0,\"otgOnline\":0,\"usbStatus\":0,\"shortCHwStatus\":0,\"shortIcOtpStatus\":0,\"bmsStatus\":0}}}}",
+        icon, power, power, fast, fast, power, bypass, rm, s.fcc_mah
     )
 }
 
@@ -266,8 +290,8 @@ fn build_soh_mesg() -> String {
     let cc = rm * 1000;
 
     format!(
-        "soh=100;fcc={};rm={};cc={};vol={};temp={};cur={};soc={};batt_auth=1;cycle={};qmax={}",
-        s.fcc_mah, rm, cc, s.vol_mv, s.temp, s.cur_ma, s.cap, s.cycle, s.fcc_mah
+        "soh={};fcc={};rm={};cc={};vol={};temp={};cur={};soc={};batt_auth=1;cycle={};qmax={}",
+        s.soh, s.fcc_mah, rm, cc, s.vol_mv, s.temp, s.cur_ma, s.cap, s.cycle, s.fcc_mah
     )
 }
 
@@ -282,8 +306,8 @@ fn build_exchange_mesg() -> String {
     let ac_on = if s.online { 1 } else { 0 };
 
     format!(
-        "bcc_exp_status=0\nbattery_capacity={}\nbattery_voltage_now={}\nbattery_voltage_min=0\nbattery_temp={}\nbattery_current_now={}\nbattery_charge_now={}\nbattery_sub_current=0\nusb_fast_chg_type={}\nbattery_voocchg_ing={}\nbattery_ppschg_ing={}\nbattery_ppschg_power={}\nusb_input_current_now={}\nbattery_short_ic_otp_status=0\nbattery_authenticate=1\nbattery_bqfs_status=0\ngauge_ibat_deviation=0\nbattery_charge_technology=3\nparallel_chg_mos_status=0\nwireless_current_now=0\nwireless_rx_version=0\nwireless_tx_version=\nwireless_idt_adc_test=0\nwireless_enable_tx=4\nbattery_status=1\nwireless_voltage_now=0\nwireless_real_type=\nwireless_charger_type=0\nwireless_charge_pump_en=\nwireless_deviated=\nbattery_temp_not_plug=0\nbattery_voltage_max_not_plug=0\nbattery_voltage_min_not_plug=0\ndual_chan_support=0\ndual_chan_vbat_status=0\ndual_chan_buck_status=0\ndual_chan_temp_range_status=0\nchargerAcOnline={}\n\nbob_status=0\nbob_status_reg=0\nttf_info=0,0\nbsl_data=\neis_data=\nbattery_type_str=Li-ion\nbatt_chemID=0\nbattery_uisoh=100\nbattery_uisoh_is_100=1\nbattery_realsoh=100\n",
-        s.cap, s.vol_mv, s.temp, s.cur_ma, rm, fast_type, vooc_ing, pps_ing, pps_pwr, usb_in, ac_on
+        "bcc_exp_status=0\nbattery_capacity={}\nbattery_voltage_now={}\nbattery_voltage_min=0\nbattery_temp={}\nbattery_current_now={}\nbattery_charge_now={}\nbattery_sub_current=0\nusb_fast_chg_type={}\nbattery_voocchg_ing={}\nbattery_ppschg_ing={}\nbattery_ppschg_power={}\nusb_input_current_now={}\nbattery_short_ic_otp_status=0\nbattery_authenticate=1\nbattery_bqfs_status=0\ngauge_ibat_deviation=0\nbattery_charge_technology=3\nparallel_chg_mos_status=0\nwireless_current_now=0\nwireless_rx_version=0\nwireless_tx_version=\nwireless_idt_adc_test=0\nwireless_enable_tx=4\nbattery_status=1\nwireless_voltage_now=0\nwireless_real_type=\nwireless_charger_type=0\nwireless_charge_pump_en=\nwireless_deviated=\nbattery_temp_not_plug=0\nbattery_voltage_max_not_plug=0\nbattery_voltage_min_not_plug=0\ndual_chan_support=0\ndual_chan_vbat_status=0\ndual_chan_buck_status=0\ndual_chan_temp_range_status=0\nchargerAcOnline={}\n\nbob_status=0\nbob_status_reg=0\nttf_info=0,0\nbsl_data=\neis_data=\nbattery_type_str=Li-ion\nbatt_chemID=0\nbattery_uisoh={}\nbattery_uisoh_is_100={}\nbattery_realsoh={}\n",
+        s.cap, s.vol_mv, s.temp, s.cur_ma, rm, fast_type, vooc_ing, pps_ing, pps_pwr, usb_in, ac_on, s.soh, if s.soh >= 100 { 1 } else { 0 }, s.soh
     )
 }
 
@@ -412,7 +436,7 @@ impl rsbinder::Remotable for ChargerBinderService {
             }
             7 => {
                 // getBattPPSChgPower()
-                reply_ok_i32(reply, if is_fast_charging_now() { 33 } else { 0 })
+                reply_ok_i32(reply, get_snapshot().ta_power)
             }
             9 | 32 | 36 | 37 => {
                 // getBattShortIcOtpStatus / getPsyBatteryNotify / getPsyBatteryShortFeature / getPsyBatteryShortStatus
@@ -428,7 +452,7 @@ impl rsbinder::Remotable for ChargerBinderService {
             }
             27 => {
                 // getPsyBatteryCC() (cycle count)
-                reply_ok_i32(reply, read_sysfs_i32(PATH_CYCLE_COUNT, 0).max(0))
+                reply_ok_i32(reply, get_snapshot().cycle)
             }
             28 => {
                 // getPsyBatteryCurrentNow()
@@ -436,7 +460,7 @@ impl rsbinder::Remotable for ChargerBinderService {
             }
             29 => {
                 // getPsyBatteryFcc() (mAh)
-                reply_ok_i32(reply, 5000)
+                reply_ok_i32(reply, get_snapshot().fcc_mah)
             }
             31 => {
                 // getPsyBatteryLevel()
@@ -461,7 +485,7 @@ impl rsbinder::Remotable for ChargerBinderService {
             }
             58 => {
                 // getUIsohValue() -> Battery Health %
-                reply_ok_i32(reply, 100)
+                reply_ok_i32(reply, get_snapshot().soh)
             }
 
             // --- Verified setters (ICharger V12 AIDL) ---
