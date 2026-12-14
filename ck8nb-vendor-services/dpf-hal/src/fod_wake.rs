@@ -67,7 +67,7 @@ fn ensure_uinput_device(guard: &mut Option<std::fs::File>) -> bool {
         absfuzz: [0; 64],
         absflat: [0; 64],
     };
-    let label = b"fod-wake";
+    let label = b"ck8nb-fod-wake";
     dev.name[..label.len()].copy_from_slice(label);
 
     let bytes = unsafe {

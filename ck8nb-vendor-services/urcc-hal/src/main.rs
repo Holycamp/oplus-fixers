@@ -268,7 +268,7 @@ impl rsbinder::Remotable for UrccService {
 }
 
 fn main() {
-    log_info("urcc service starting");
+    log_info("OplusUrccHal (IUrcc V1 v3.1 smoothed GPU %) starting");
     if let Err(e) = ProcessState::init_default() {
         log_info(&format!("binder init failed: {e:?}"));
         std::process::exit(1);
