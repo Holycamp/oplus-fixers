@@ -210,6 +210,7 @@ impl IOplusTouch for TouchHal {
     }
 
     fn touchWriteNodeFile(&self, _d: i32, flag: i32, info: &str) -> BinderResult<i32> {
+        logging::info(&format!("touchWriteNodeFile flag={flag} info={info}"));
         match flag {
             NODE_DOUBLE_TAP | NODE_DOUBLE_TAP_INDEP => {
                 Ok(if set_dt2w_enabled(parse_touch_enable(info)) { 0 } else { -1 })
@@ -226,6 +227,7 @@ impl IOplusTouch for TouchHal {
     }
 
     fn touchWriteNodeFileOneWay(&self, _d: i32, flag: i32, info: &str) -> BinderResult<()> {
+        logging::info(&format!("touchWriteNodeFileOneWay flag={flag} info={info}"));
         match flag {
             NODE_DOUBLE_TAP | NODE_DOUBLE_TAP_INDEP => {
                 let _ = set_dt2w_enabled(parse_touch_enable(info));

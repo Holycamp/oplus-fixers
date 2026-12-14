@@ -57,8 +57,6 @@ const PATH_BCC_CURRENT: &str = "/sys/devices/platform/charger/bcc_current";
 static BYPASS_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 const PATH_VBUS_VOLTAGE: &str = "/sys/class/power_supply/mtk-master-charger/voltage_now";
-const PATH_INPUT_LIMIT: &str = "/sys/class/power_supply/mtk-master-charger/input_current_limit";
-const PATH_FAST_CHG_IND: &str = "/sys/devices/platform/charger/fast_chg_indicator";
 const PATH_PUMP_EXPRESS: &str = "/sys/devices/platform/charger/Pump_Express";
 const PATH_CYCLE_COUNT: &str = "/sys/class/power_supply/battery/cycle_count";
 const PATH_CHARGE_FULL: &str = "/sys/class/power_supply/battery/charge_full";
