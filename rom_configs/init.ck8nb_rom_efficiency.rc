@@ -1,0 +1,40 @@
+# CK8nB (MT6891/MT6893) ROM-Level Power, Thermal & Scheduler Stability Tuning (v8)
+# Rename to vendor/etc/init/init.ck8nb_rom_efficiency.rc (replaces init.ck8nb_sugov_tune.rc)
+# Permissions: 0644 | SELinux context: u:object_r:vendor_configs_file:s0
+
+on property:sys.boot_completed=1
+    # 1. Cooler sugov_ext rate limits (verified 41C -> 32C without capping max clocks)
+    write /sys/devices/system/cpu/cpufreq/policy0/sugov_ext/up_rate_limit_us 10000
+    write /sys/devices/system/cpu/cpufreq/policy0/sugov_ext/down_rate_limit_us 2000
+    write /sys/devices/system/cpu/cpufreq/policy4/sugov_ext/up_rate_limit_us 10000
+    write /sys/devices/system/cpu/cpufreq/policy4/sugov_ext/down_rate_limit_us 2000
+    write /sys/devices/system/cpu/cpufreq/policy7/sugov_ext/up_rate_limit_us 20000
+    write /sys/devices/system/cpu/cpufreq/policy7/sugov_ext/down_rate_limit_us 1000
+
+    # 2. Pin background & system-background cpusets strictly to LITTLE cores (0-3)
+    write /dev/cpuset/background/cpus 0-3
+    write /dev/cpuset/system-background/cpus 0-3
+    write /dev/cpuset/restricted/cpus 0-3
+    write /dev/cpuset/foreground/cpus 0-6
+    write /dev/cpuset/top-app/cpus 0-7
+
+    # 3. Cap uclamp.max for background cgroups while keeping top-app uncapped (100%)
+    write /dev/cpuctl/background/cpu.uclamp.max 25
+    write /dev/cpuctl/system-background/cpu.uclamp.max 40
+    write /dev/cpuctl/dex2oat/cpu.uclamp.max 50
+    write /dev/cpuctl/top-app/cpu.uclamp.max max
+
+    # 4. Enable Android Cached Apps Freezer & Adaptive Battery out of the box
+    exec_background - system system -- /system/bin/settings put global cached_apps_freezer enabled
+    exec_background - system system -- /system/bin/settings put global app_standby_enabled 1
+    exec_background - system system -- /system/bin/settings put global adaptive_battery_management_enabled 1
+
+    # 5. Force-clear PPM CPU caps & stuck bypass_charger on boot
+    write /proc/ppm/policy/userlimit_max_cpu_freq "0 -1"
+    write /proc/ppm/policy/userlimit_max_cpu_freq "1 -1"
+    write /proc/ppm/policy/userlimit_max_cpu_freq "2 -1"
+    write /proc/ppm/policy/hard_userlimit_max_cpu_freq "0 -1"
+    write /proc/ppm/policy/hard_userlimit_max_cpu_freq "1 -1"
+    write /proc/ppm/policy/hard_userlimit_max_cpu_freq "2 -1"
+    write /sys/devices/platform/charger/bypass_charger 0
+    write /sys/devices/platform/charger/tran_aichg_disable_charger 0

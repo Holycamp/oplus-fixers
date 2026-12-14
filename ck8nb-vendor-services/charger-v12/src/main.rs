@@ -88,7 +88,7 @@ extern "C" {
 fn log_info(msg: &str) {
     if let Ok(c) = CString::new(msg) {
         unsafe {
-            __android_log_write(4, b"OplusChargerV12".as_ptr() as *const _, c.as_ptr());
+            __android_log_write(4, b"OplusChargerV12\0".as_ptr() as *const _, c.as_ptr());
         }
     }
 }
@@ -462,10 +462,12 @@ impl rsbinder::Remotable for ChargerBinderService {
                 reply_ok_i32(reply, 0)
             }
             120 | 121 => {
-                // setBypassCharge(String val) - explicit bypass toggle only
+                // Logged only: ColorOS 17 tx 120/121 previously tripped bypass_charger=1 on boot/plug-in
                 let val: String = data.read().unwrap_or_default();
-                log_info(&format!("tx {method_id} setBypassCharge({val})"));
-                set_bypass_state(parse_enable_str(&val));
+                log_info(&format!("tx {method_id} ignored bypass request(val={val})"));
+                if !parse_enable_str(&val) {
+                    set_bypass_state(false);
+                }
                 reply_ok_i32(reply, 0)
             }
             127 => {
@@ -477,8 +479,10 @@ impl rsbinder::Remotable for ChargerBinderService {
 
                 match cmd {
                     24 | 25 => {
-                        log_info(&format!("tx 127 setChgConfig(cmd={cmd}, arg1={arg1}, arg2={arg2}) -> {enable}"));
-                        set_bypass_state(enable);
+                        log_info(&format!("tx 127 setChgConfig(cmd={cmd}, arg1={arg1}, arg2={arg2}) -> ignored (enable={enable})"));
+                        if !enable {
+                            set_bypass_state(false);
+                        }
                     }
                     7 => {
                         let _ = write_sysfs_str(PATH_BCC_CURRENT, arg1.trim());
@@ -494,8 +498,10 @@ impl rsbinder::Remotable for ChargerBinderService {
                 let enable_flag: i32 = data.read().unwrap_or(0);
                 let enable = parse_enable_str(&arg1) || enable_flag != 0;
                 if matches!(cmd, 24 | 25) {
-                    log_info(&format!("tx 129 setChgSwitch(cmd={cmd}, arg1={arg1}, flag={enable_flag}) -> {enable}"));
-                    set_bypass_state(enable);
+                    log_info(&format!("tx 129 setChgSwitch(cmd={cmd}, arg1={arg1}, flag={enable_flag}) -> ignored (enable={enable})"));
+                    if !enable {
+                        set_bypass_state(false);
+                    }
                 }
                 reply_ok_i32(reply, 0)
             }

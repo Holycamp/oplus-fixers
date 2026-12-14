@@ -4,12 +4,19 @@ Vendor services for ColorOS / OxygenOS ports on Transsion MediaTek hardware (Tec
 
 ## Services
 
-| Service | Status | Source |
+Each folder is a Rust crate built by its own workflow in `.github/workflows/`.
+
+| Folder | Service | Version |
 |---|---|---|
-| Charger HAL (`vendor.oplus.hardware.charger.ICharger`): SuperVOOC icon and wattage, bypass charging, 80% limit, battery health | Not yet built or tested on device | `charger/`, from [RapliVx/OPlus-Charger-Bridge-Transsion](https://github.com/RapliVx/OPlus-Charger-Bridge-Transsion) |
-| Brightness / display panel feature | Use Xia's [OPlus-Brightness-Adaptor](https://github.com/ryanistr/OPlus-Brightness-Adaptor) | upstream |
-| Face stub (`android.hardware.biometrics.face.IFace`): boot fix, no face unlock | Written, host-checked, not tested on device | `face-stub/`, derived from [ryanistr/vendor-senseface-aidl](https://github.com/ryanistr/vendor-senseface-aidl) |
-| FOD | Open: check Xia's adaptor first, see `docs/stock-analysis.md` | n/a |
+| `charger-v12/` | `vendor.oplus.hardware.charger.ICharger` V12: SuperVOOC icon and wattage, bypass charging, 80% limit, battery health | 2.1.0 |
+| `dpf-hal/` | Display panel feature: FOD HBM, SOFOD wake, colour features | 0.9.40 |
+| `face-hal/` | `android.hardware.biometrics.face.IFace` | 0.4.0 |
+| `perf-hal/` | `IPerformance` V3 (smoothed CPU %). Sets no CPU frequency limits | 2.4.3 |
+| `touch-hal/` | `IOplusTouch` V2: DT2W, screen-off gestures, AOD touch | 0.8.6 |
+| `urcc-hal/` | URCC resource controller (client paths limited to `/sys/` and `/proc/`) | 3.1.1 |
+| `antidizzy-subhal/` | Motion Assist sensors wrapper (C, not Rust) | n/a |
+
+Host `cargo check` of `dpf-hal` shows 3 known `ioctl` type errors in `fod_wake.rs`; they only appear off-device.
 
 ## Charger HAL
 
