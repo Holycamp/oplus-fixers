@@ -56,11 +56,6 @@ const PATH_BCC_CURRENT: &str = "/sys/devices/platform/charger/bcc_current";
 
 static BYPASS_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-const USB_TYPE_PATHS: &[&str] = &[
-    "/sys/class/power_supply/charger/type",
-    "/sys/class/power_supply/usb/type",
-    "/sys/class/power_supply/usb_switch/type",
-];
 const PATH_VBUS_VOLTAGE: &str = "/sys/class/power_supply/mtk-master-charger/voltage_now";
 const PATH_INPUT_LIMIT: &str = "/sys/class/power_supply/mtk-master-charger/input_current_limit";
 const PATH_FAST_CHG_IND: &str = "/sys/devices/platform/charger/fast_chg_indicator";
@@ -161,34 +156,13 @@ fn read_snapshot_fresh() -> ChgSnapshot {
     }
     let mut fast_chg = false;
     if online {
-        let ilim = read_sysfs_i32(PATH_INPUT_LIMIT, 0);
-        let fast_ind = read_sysfs_i32(PATH_FAST_CHG_IND, 0);
         let pe_ind = read_sysfs_i32(PATH_PUMP_EXPRESS, 0);
         let mut vbus_mv = read_sysfs_i32(PATH_VBUS_VOLTAGE, 0);
         if vbus_mv > 100_000 {
             vbus_mv /= 1000;
         }
-        let mut usb_type = String::new();
-        for &tp in USB_TYPE_PATHS {
-            if let Ok(ut) = fs::read_to_string(tp) {
-                let t = ut.trim().to_ascii_uppercase();
-                if !t.is_empty() && t != "UNKNOWN" {
-                    usb_type = t;
-                    break;
-                }
-            }
-        }
-        let is_sdp = usb_type == "USB" || usb_type == "USB_SDP" || usb_type == "SDP";
-        if vbus_mv >= 6500 || ilim >= 1_500_000 || cur_ma >= 1200 || fast_ind > 0 || pe_ind > 0 {
-            fast_chg = true;
-        } else if !is_sdp
-            && (usb_type.contains("DCP")
-                || usb_type.contains("PD")
-                || usb_type.contains("PE")
-                || usb_type.contains("AFC")
-                || usb_type.contains("FAST")
-                || usb_type.contains("MAINS"))
-        {
+        // Only trigger SuperVOOC on real high-voltage/high-current fast charge (never 5V PC USB or 5V powerbank)
+        if vbus_mv >= 6500 || pe_ind > 0 || cur_ma >= 2500 {
             fast_chg = true;
         }
     }
@@ -236,9 +210,18 @@ fn get_bypass_state() -> bool {
 }
 
 fn set_bypass_state(enable: bool) {
-    BYPASS_ACTIVE.store(enable, Ordering::Relaxed);
-    let val = if enable { "1" } else { "0" };
-    let inv = if enable { "0" } else { "1" };
+    let mut final_enable = enable;
+    if final_enable {
+        let cap = read_sysfs_i32(PATH_BAT_CAPACITY, 50);
+        if cap < 10 {
+            log_info(&format!("blocked bypass ON at low battery ({cap}%)"));
+            final_enable = false;
+        }
+    }
+    log_info(&format!("set_bypass_state({final_enable})"));
+    BYPASS_ACTIVE.store(final_enable, Ordering::Relaxed);
+    let val = if final_enable { "1" } else { "0" };
+    let inv = if final_enable { "0" } else { "1" };
     for &p in BYPASS_PATHS {
         write_sysfs_str(p, val);
     }
@@ -476,18 +459,14 @@ impl rsbinder::Remotable for ChargerBinderService {
 
             // --- Bypass Charging & Config Setters ---
             78 => {
-                // setChargeStopThreshold(int level)
-                let level: i32 = data.read().unwrap_or(0);
-                if level == 1 {
-                    set_bypass_state(true);
-                } else if level >= 100 || level == 0 {
-                    set_bypass_state(false);
-                }
+                // setChargeStopThreshold(int level) - never auto-enable bypass here
+                let _level: i32 = data.read().unwrap_or(0);
                 reply_ok_i32(reply, 0)
             }
             120 | 121 => {
-                // setBypassCharge(String val)
+                // setBypassCharge(String val) - explicit bypass toggle only
                 let val: String = data.read().unwrap_or_default();
+                log_info(&format!("tx {method_id} setBypassCharge({val})"));
                 set_bypass_state(parse_enable_str(&val));
                 reply_ok_i32(reply, 0)
             }
@@ -499,8 +478,10 @@ impl rsbinder::Remotable for ChargerBinderService {
                 let enable = parse_enable_str(&arg1) || arg2 > 0;
 
                 match cmd {
-                    24 | 25 | 26 | 33 => set_bypass_state(enable),
-                    5 => set_bypass_state(!enable), // cmd 5 is mmi_charging_enable (0 = bypass on)
+                    24 | 25 => {
+                        log_info(&format!("tx 127 setChgConfig(cmd={cmd}, arg1={arg1}, arg2={arg2}) -> {enable}"));
+                        set_bypass_state(enable);
+                    }
                     7 => {
                         let _ = write_sysfs_str(PATH_BCC_CURRENT, arg1.trim());
                     }
@@ -514,8 +495,8 @@ impl rsbinder::Remotable for ChargerBinderService {
                 let arg1: String = data.read().unwrap_or_default();
                 let enable_flag: i32 = data.read().unwrap_or(0);
                 let enable = parse_enable_str(&arg1) || enable_flag != 0;
-                // Only bypass cmds (same set as setChgConfig); other switches must not stop charging.
-                if matches!(cmd, 24 | 25 | 26 | 33) {
+                if matches!(cmd, 24 | 25) {
+                    log_info(&format!("tx 129 setChgSwitch(cmd={cmd}, arg1={arg1}, flag={enable_flag}) -> {enable}"));
                     set_bypass_state(enable);
                 }
                 reply_ok_i32(reply, 0)
@@ -535,6 +516,7 @@ fn main() {
     for &p in BYPASS_PATHS {
         let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o666));
     }
+    set_bypass_state(false);
     if let Err(e) = ProcessState::init_default() {
         log_info(&format!("binder init failed: {e:?}"));
         std::process::exit(1);
