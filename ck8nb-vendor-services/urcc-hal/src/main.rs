@@ -181,7 +181,12 @@ fn parse_requested_res_ids(data: &mut Parcel) -> Vec<(i32, String)> {
 
 fn dispatch_res_state_request(data: &mut Parcel, reply: &mut Parcel) -> BinderResult<()> {
     let reqs = parse_requested_res_ids(data);
-    let gpu_pct = read_live_gpu_pct();
+    let need_gpu = reqs.is_empty()
+        || reqs.iter().any(|(id, path)| {
+            !path.starts_with('/')
+                && (*id == RES_GPU_BUSY_PERCENTAGE || *id == RES_GPU_MEASURE_LOADING)
+        });
+    let gpu_pct = if need_gpu { read_live_gpu_pct() } else { 0 };
 
     let mut results: Vec<(i32, String, String, String)> = Vec::new();
     if reqs.is_empty() {
@@ -268,7 +273,7 @@ impl rsbinder::Remotable for UrccService {
 }
 
 fn main() {
-    log_info("OplusUrccHal (IUrcc V1 v3.1 smoothed GPU %) starting");
+    log_info("OplusUrccHal (IUrcc V1 v3.2 lazy smoothed GPU %) starting");
     if let Err(e) = ProcessState::init_default() {
         log_info(&format!("binder init failed: {e:?}"));
         std::process::exit(1);
