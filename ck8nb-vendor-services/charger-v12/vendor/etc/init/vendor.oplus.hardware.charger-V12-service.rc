@@ -40,11 +40,6 @@ on post-fs-data
     chown system system /sys/class/oplus_chg/battery/bcc_current
     chmod 0666 /sys/class/oplus_chg/battery/bcc_current
 
-on property:sys.boot_completed=1
-    # Ensure bypass charging starts disabled on clean boot unless requested by ColorOS Game Space / Battery UI
-    write /sys/devices/platform/charger/bypass_charger 0
-    write /sys/devices/platform/mtk_charger/bypass_charger 0
-
 service vendor.oplus.charger-V12 /vendor/bin/hw/vendor.oplus.hardware.charger-V12-service
     class hal
     user root

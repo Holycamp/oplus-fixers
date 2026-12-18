@@ -1,6 +1,0 @@
-service vendor.face-default /vendor/bin/hw/android.hardware.biometrics.face-service.default
-    class late_start
-    user system
-    group system camera
-    task_profiles ProcessCapacityHigh
-    capabilities SYS_NICE

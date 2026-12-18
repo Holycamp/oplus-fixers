@@ -1,6 +1,0 @@
-service vendor.face-ck8nb /vendor/bin/hw/android.hardware.biometrics.face-service.ck8nb
-    class late_start
-    user system
-    group system camera
-    task_profiles ProcessCapacityHigh
-    capabilities SYS_NICE

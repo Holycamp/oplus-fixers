@@ -1,5 +1,0 @@
-service vendor.perf-hal /vendor/bin/hw/vendor.oplus.hardware.performance-service
-    class hal
-    user system
-    group system
-    interface aidl vendor.oplus.hardware.performance.IPerformance/default
