@@ -7,6 +7,18 @@ on:
       - ".github/workflows/build-urcc-hal.yml"
   workflow_dispatch:
 
+concurrency:
+  group: build-urcc-hal
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: 2
+  CARGO_PROFILE_RELEASE_LTO: false
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+  CARGO_PROFILE_RELEASE_STRIP: symbols
+
 jobs:
   build-urcc:
     runs-on: ubuntu-latest
@@ -15,6 +27,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ck8nb-vendor-services/urcc-hal
+          cache-all-crates: true
 
       - name: Setup Android NDK
         run: |
