@@ -1,0 +1,17 @@
+<manifest version="1.0" type="device">
+    <hal format="aidl">
+        <name>vendor.oplus.hardware.displaypanelfeature</name>
+        <version>1</version>
+        <fqname>IDisplayPanelFeature/default</fqname>
+    </hal>
+    <hal format="aidl">
+        <name>vendor.oplus.hardware.displaycolorfeature</name>
+        <version>1</version>
+        <fqname>IDisplayColorFeature/default</fqname>
+    </hal>
+    <hal format="aidl">
+        <name>vendor.oplus.hardware.display.MixLut3D</name>
+        <version>2</version>
+        <fqname>IMixLut3D/default</fqname>
+    </hal>
+</manifest>

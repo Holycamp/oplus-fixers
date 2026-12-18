@@ -1,0 +1,19 @@
+[package]
+name = "vendor-oplus-charger-v12"
+version = "2.2.0"
+edition = "2021"
+
+[[bin]]
+name = "vendor-oplus-charger-v12"
+path = "src/main.rs"
+
+[dependencies]
+rsbinder = "0.13"
+libc = "0.2"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
