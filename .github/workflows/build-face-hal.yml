@@ -1,4 +1,4 @@
-name: 3. Build Face HAL (SFace + Liveness)
+name: 3. Build Face HAL (Fast Cached)
 
 on:
   push:
@@ -7,14 +7,39 @@ on:
       - ".github/workflows/build-face-hal.yml"
   workflow_dispatch:
 
+concurrency:
+  group: build-face-hal
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: 2
+  CARGO_PROFILE_RELEASE_LTO: false
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+  CARGO_PROFILE_RELEASE_STRIP: symbols
+
 jobs:
   build-face:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ck8nb-vendor-services/face-hal
+          cache-all-crates: true
+
+      - name: Cache ONNX models
+        id: onnx-cache
+        uses: actions/cache@v4
+        with:
+          path: .onnx-cache
+          key: ck8nb-face-onnx-v1
 
       - name: Setup Android NDK
         run: |
@@ -28,15 +53,22 @@ jobs:
         run: |
           cargo build --release --manifest-path ck8nb-vendor-services/face-hal/Cargo.toml --target aarch64-linux-android
 
+      - name: Download ONNX models (cache miss only)
+        if: steps.onnx-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p .onnx-cache
+          curl -fL "https://huggingface.co/opencv/face_detection_yunet/resolve/main/face_detection_yunet_2023mar.onnx" -o .onnx-cache/yunet.onnx &
+          curl -fL "https://huggingface.co/opencv/face_recognition_sface/resolve/main/face_recognition_sface_2021dec.onnx" -o .onnx-cache/sface.onnx &
+          (curl -fL "https://github.com/serengil/deepface_models/releases/download/v1.0/2.7_80x80_MiniFASNetV2.onnx" -o .onnx-cache/liveness.onnx || curl -fL "https://github.com/QingHeYang/Silent-Face-Anti-Spoofing-onnx/raw/main/onnx/2.7_80x80_MiniFASNetV2.onnx" -o .onnx-cache/liveness.onnx) &
+          wait
+
       - name: Stage /vendor/ package + ONNX models
         run: |
           mkdir -p dist/vendor/bin/hw dist/vendor/etc/ck8nb_face
           cp ck8nb-vendor-services/face-hal/target/aarch64-linux-android/release/ck8nb-face-hal dist/vendor/bin/hw/android.hardware.biometrics.face-service.default
           cp -r ck8nb-vendor-services/face-hal/vendor/. dist/vendor/ 2>/dev/null || true
+          cp .onnx-cache/*.onnx dist/vendor/etc/ck8nb_face/
           chmod 0755 dist/vendor/bin/hw/*
-          curl -fL "https://huggingface.co/opencv/face_detection_yunet/resolve/main/face_detection_yunet_2023mar.onnx" -o dist/vendor/etc/ck8nb_face/yunet.onnx
-          curl -fL "https://huggingface.co/opencv/face_recognition_sface/resolve/main/face_recognition_sface_2021dec.onnx" -o dist/vendor/etc/ck8nb_face/sface.onnx
-          (curl -fL "https://github.com/serengil/deepface_models/releases/download/v1.0/2.7_80x80_MiniFASNetV2.onnx" -o dist/vendor/etc/ck8nb_face/liveness.onnx || curl -fL "https://github.com/QingHeYang/Silent-Face-Anti-Spoofing-onnx/raw/main/onnx/2.7_80x80_MiniFASNetV2.onnx" -o dist/vendor/etc/ck8nb_face/liveness.onnx)
           ls -lh dist/vendor/bin/hw/ dist/vendor/etc/ck8nb_face/
 
       - uses: actions/upload-artifact@v4
