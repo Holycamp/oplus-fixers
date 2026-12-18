@@ -826,13 +826,16 @@ fn main() {
             "dcf register failed: {e:?}; continuing DPF/FOD daemon"
         )),
     }
-    let binder = BnDisplayPanelFeature::new_binder(Dpf);
-    match hub::add_service(SERVICE_NAME, binder.as_binder()) {
-        Ok(()) => logging::info(&format!("registered {SERVICE_NAME}")),
-        Err(e) => {
-            logging::error(&format!("register failed: {e:?}; continuing pure FOD daemon"));
-            loop {
-                std::thread::sleep(std::time::Duration::from_secs(3600));
+    let xia_present = std::path::Path::new("/vendor/bin/hw/xia.display.adaptor").exists()
+        || std::path::Path::new("/odm/bin/hw/xia.display.adaptor").exists();
+    if xia_present {
+        logging::info("xia.display.adaptor present -> preserving its IDisplayPanelFeature/default (FOD/DCF/MixLut3D active)");
+    } else {
+        let binder = BnDisplayPanelFeature::new_binder(Dpf);
+        match hub::add_service(SERVICE_NAME, binder.as_binder()) {
+            Ok(()) => logging::info(&format!("registered {SERVICE_NAME}")),
+            Err(e) => {
+                logging::error(&format!("register failed: {e:?}; continuing pure FOD daemon"));
             }
         }
     }
