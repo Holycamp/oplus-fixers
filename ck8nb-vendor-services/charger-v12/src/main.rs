@@ -310,7 +310,25 @@ fn set_bypass_state(enable: bool) {
 
 fn parse_enable_str(s: &str) -> bool {
     let trimmed = s.trim();
+    if trimmed.contains("switch=0") {
+        return false;
+    }
+    if trimmed.contains("switch=1") {
+        return true;
+    }
+    if trimmed.is_empty()
+        || trimmed == "0"
+        || trimmed == "0,0"
+        || trimmed.ends_with(",0")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("disable")
+        || trimmed.eq_ignore_ascii_case("disabled")
+        || trimmed.eq_ignore_ascii_case("off")
+    {
+        return false;
+    }
     if trimmed.contains("0,1")
+        || trimmed.ends_with(",1")
         || trimmed.eq_ignore_ascii_case("true")
         || trimmed.eq_ignore_ascii_case("enable")
         || trimmed.eq_ignore_ascii_case("enabled")
@@ -539,13 +557,15 @@ impl rsbinder::Remotable for ChargerBinderService {
                 reply_ok_i32(reply, 0)
             }
             90 => {
-                // setPsyMmiChgEn(String val) -> "0" enables bypass, "1" resumes charging
+                // setPsyMmiChgEn(String val) -> never auto-enable bypass on "0" (ColorOS boot/thermal calls it);
+                // only allow "1"/"true" to resume normal charging if bypass was active.
                 let val: String = data.read().unwrap_or_default();
                 let t = val.trim();
-                if t == "0" || t.eq_ignore_ascii_case("false") {
-                    set_bypass_state(true);
-                } else if t == "1" || t.eq_ignore_ascii_case("true") {
-                    set_bypass_state(false);
+                log_info(&format!("tx 90 setPsyMmiChgEn(val={t})"));
+                if t == "1" || t.eq_ignore_ascii_case("true") {
+                    if get_bypass_state() {
+                        set_bypass_state(false);
+                    }
                 }
                 reply_ok_i32(reply, 0)
             }
@@ -553,7 +573,9 @@ impl rsbinder::Remotable for ChargerBinderService {
                 // ColorOS 17 boot/plug-in calls on 120/121 can spuriously request bypass; only allow OFF here
                 let val: String = data.read().unwrap_or_default();
                 if !parse_enable_str(&val) {
-                    set_bypass_state(false);
+                    if get_bypass_state() {
+                        set_bypass_state(false);
+                    }
                 } else {
                     log_info(&format!("tx {method_id} ignored spurious bypass ON (val={val})"));
                 }
@@ -561,14 +583,32 @@ impl rsbinder::Remotable for ChargerBinderService {
             }
             127 => {
                 // setChgConfig(int cmd, String arg1, int arg2) -> int
+                // Copied from verified working commit 8c45548:
+                // Settings & Game Space user toggles send "switch=1" / "switch=0";
+                // anything else without switch=1 is automatic and never turns bypass ON.
+                // Also fixed arg2 (string len) so plain "0" / "0,0" still turns bypass OFF.
                 let cmd: i32 = data.read().unwrap_or(0);
                 let arg1: String = data.read().unwrap_or_default();
                 let arg2: i32 = data.read().unwrap_or(0);
-                let enable = parse_enable_str(&arg1) || arg2 > 0;
+                let enable = if !arg1.trim().is_empty() {
+                    parse_enable_str(&arg1)
+                } else {
+                    arg2 > 0
+                };
 
                 match cmd {
-                    24 | 25 | 26 | 33 => set_bypass_state(enable),
-                    5 => set_bypass_state(!enable),
+                    24 | 25 => {
+                        let user_on = arg1.contains("switch=1");
+                        let user_off = arg1.contains("switch=0") || !enable;
+                        log_info(&format!(
+                            "tx 127 setChgConfig(cmd={cmd}, arg1={arg1}, arg2={arg2}) user_on={user_on} user_off={user_off}"
+                        ));
+                        if user_on {
+                            set_bypass_state(true);
+                        } else if user_off {
+                            set_bypass_state(false);
+                        }
+                    }
                     7 => {
                         let _ = write_sysfs_str(PATH_BCC_CURRENT, arg1.trim());
                     }
@@ -578,12 +618,22 @@ impl rsbinder::Remotable for ChargerBinderService {
             }
             129 => {
                 // setChgSwitch(int cmd, String arg1, bool enable) -> int
+                // Copied from verified working commit 8c45548: never turns bypass ON, allows OFF.
                 let cmd: i32 = data.read().unwrap_or(0);
                 let arg1: String = data.read().unwrap_or_default();
                 let enable_flag: i32 = data.read().unwrap_or(0);
-                let enable = parse_enable_str(&arg1) || enable_flag != 0;
-                if matches!(cmd, 24 | 25 | 26 | 33) {
-                    set_bypass_state(enable);
+                let enable = if !arg1.trim().is_empty() {
+                    parse_enable_str(&arg1)
+                } else {
+                    enable_flag != 0
+                };
+                if matches!(cmd, 24 | 25) {
+                    log_info(&format!(
+                        "tx 129 setChgSwitch(cmd={cmd}, arg1={arg1}, flag={enable_flag}) on ignored (enable={enable})"
+                    ));
+                    if arg1.contains("switch=0") || !enable {
+                        set_bypass_state(false);
+                    }
                 }
                 reply_ok_i32(reply, 0)
             }
@@ -598,7 +648,7 @@ impl rsbinder::Remotable for ChargerBinderService {
 }
 
 fn main() {
-    log_info("OplusChargerV12 v12.4 (Zero-Poll + 1.5s Cache + Real SOH + Bypass + 33W SuperVOOC) starting");
+    log_info("OplusChargerV12 v12.7 (Zero-Poll + 1.5s Cache + Real SOH + Bypass + 33W SuperVOOC) starting");
     for &p in BYPASS_PATHS {
         let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o666));
     }
