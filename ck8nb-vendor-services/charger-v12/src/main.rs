@@ -442,10 +442,11 @@ fn build_json_update() -> String {
     let s = get_snapshot();
     let rm = (s.cap * s.fcc_mah) / 100;
     let bypass = if s.bypass { 1 } else { 0 };
-    let icon = if s.fast_chg { 3 } else { 0 };
-    let power = s.live_watts;
-    let fast = if s.fast_chg { 1 } else { 0 };
-    let pps_power = if s.fast_chg { power } else { 0 };
+    let chg_dec = s.online && !s.bypass;
+    let icon = if chg_dec { 3 } else { 0 };
+    let power = if chg_dec { 68 } else { 0 };
+    let fast = if chg_dec { 1 } else { 0 };
+    let pps_power = if chg_dec { 68 } else { 0 };
 
     format!(
         "{{\"Update\":{{\"uiIconType\":{},\"uiPower\":{},\"cpaPower\":{},\"fastCharge\":{},\"isSupportSpeedCharge\":1,\"ppsCharging\":{},\"ppsChargePower\":{},\"bypassChgStatus\":{},\"notifyCode\":0,\"batteryRm\":{},\"batteryFcc\":{},\"chargeTimeRemaining\":0,\"otgOnline\":0,\"usbStatus\":0,\"shortCHwStatus\":0,\"shortIcOtpStatus\":0,\"bmsStatus\":0}}}}",
@@ -467,10 +468,11 @@ fn build_soh_mesg() -> String {
 fn build_exchange_mesg() -> String {
     let s = get_snapshot();
     let rm = (s.cap * s.fcc_mah) / 100;
-    let fast_type = if s.fast_chg { 3 } else { 0 };
-    let vooc_ing = if s.fast_chg { 1 } else { 0 };
-    let pps_ing = if s.fast_chg { 1 } else { 0 };
-    let pps_pwr = if s.fast_chg { s.live_watts } else { 0 };
+    let chg_dec = s.online && !s.bypass;
+    let fast_type = if chg_dec { 3 } else { 0 };
+    let vooc_ing = if chg_dec { 1 } else { 0 };
+    let pps_ing = if chg_dec { 1 } else { 0 };
+    let pps_pwr = if chg_dec { 68 } else { 0 };
     let usb_in = s.input_ma;
     let ac_on = if s.ac_online { 1 } else { 0 };
     let uisoh_is_100 = if s.soh >= 100 { 1 } else { 0 };
@@ -563,11 +565,11 @@ impl rsbinder::Remotable for ChargerBinderService {
                 if arg1.contains("Update") || cmd == 30 {
                     return reply_ok_str(reply, &build_json_update());
                 }
-                let watts_str = s.live_watts.to_string();
+                let chg_dec = s.online && !s.bypass;
                 let cycle_str = s.cycle.to_string();
                 match cmd {
-                    0 => reply_ok_str(reply, if s.fast_chg { "3" } else { "0" }),
-                    1 | 2 | 3 | 4 => reply_ok_str(reply, &watts_str),
+                    0 => reply_ok_str(reply, if chg_dec { "3" } else { "0" }),
+                    1 | 2 | 3 | 4 => reply_ok_str(reply, if chg_dec { "68" } else { "0" }),
                     20 => reply_ok_str(reply, &cycle_str), // GET_BATT_UI_CYCLE_COUNT
                     6 | 40 => reply_ok_str(reply, "1"),
                     31 => {
@@ -597,12 +599,12 @@ impl rsbinder::Remotable for ChargerBinderService {
             6 | 11 | 24 => {
                 // getBattPPSChgIng() / getBattVoocChgIng() / getFastCharge()
                 let s = get_snapshot();
-                reply_ok_i32(reply, if s.fast_chg { 1 } else { 0 })
+                reply_ok_i32(reply, if s.online && !s.bypass { 1 } else { 0 })
             }
             7 => {
-                // getBattPPSChgPower() -> 68 on genuine fast charge (matches v2.1.0 decimal trigger; UI wattage comes from Update JSON uiPower=33W)
+                // getBattPPSChgPower() -> 68 while charging so ColorOS 17 SystemUI shows .XX% decimal animation
                 let s = get_snapshot();
-                reply_ok_i32(reply, if s.fast_chg { 68 } else { 0 })
+                reply_ok_i32(reply, if s.online && !s.bypass { 68 } else { 0 })
             }
             9 | 32 | 36 | 37 => {
                 // getBattShortIcOtpStatus / getPsyBatteryNotify / getPsyBatteryShortFeature / getPsyBatteryShortStatus
@@ -642,14 +644,14 @@ impl rsbinder::Remotable for ChargerBinderService {
                 reply_ok_i32(reply, get_snapshot().temp)
             }
             40 => {
-                // getPsyChargeTech() (3 = SuperVOOC on genuine fast charge)
+                // getPsyChargeTech() (3 = SuperVOOC while charging for .XX% decimal animation)
                 let s = get_snapshot();
-                reply_ok_i32(reply, if s.fast_chg { 3 } else { 0 })
+                reply_ok_i32(reply, if s.online && !s.bypass { 3 } else { 0 })
             }
             41 => {
-                // getPsyFastChgType(): 3 is USB PD (no decimals in SystemUI); 300 matches v2.1.0 SuperVOOC decimal trigger
+                // getPsyFastChgType(): 300 matches v2.1.0 SuperVOOC decimal trigger while charging
                 let s = get_snapshot();
-                reply_ok_i32(reply, if s.fast_chg { 300 } else { 0 })
+                reply_ok_i32(reply, if s.online && !s.bypass { 300 } else { 0 })
             }
             42 | 60 => {
                 // getPsyInputCurrent() / getUsbInputCurrentNow() (real mA)
