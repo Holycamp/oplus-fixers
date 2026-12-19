@@ -690,10 +690,14 @@ fn fod_watch() {
                             } else if !IN_DOZE.load(Ordering::SeqCst) {
                                 SCREEN_OFF.store(false, Ordering::SeqCst); color_feature::notify_screen_off(false);
                                 arm();
-                                if !SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst)
-                                    && WAKE_PENDING.swap(false, Ordering::SeqCst)
+                                if WAKE_PENDING.swap(false, Ordering::SeqCst)
+                                    || (DOWN.load(Ordering::SeqCst)
+                                        && SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst)
+                                        && !LIT.load(Ordering::SeqCst))
                                 {
-                                    trigger_hbm_now();
+                                    // Handles "for aod jump lcm_setbacklight_cmdq" wakes where MTK LCM skips
+                                    // printing lcm_setbacklight_cmdq level = >0 after panel_doze_disable end!
+                                    force_hbm_after_wake();
                                 }
                             }
                         }
