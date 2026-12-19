@@ -33,6 +33,11 @@ on post-fs-data
     chmod 0664 /sys/class/power_supply/battery/voltage_now
     chmod 0664 /sys/class/power_supply/battery/current_now
     chmod 0664 /sys/class/power_supply/battery/temp
+    chmod 0664 /sys/class/power_supply/battery/cycle_count
+    chmod 0664 /sys/class/power_supply/battery/charge_full
+    chmod 0664 /sys/class/power_supply/tran-auto-test/bat_cycle
+    chmod 0664 /sys/class/power_supply/tran-auto-test/qmax
+    chmod 0664 /sys/class/power_supply/tran-auto-test/ta_power
 
     # Oplus virtual charger path permissions (if present on kernel/ramdisk)
     chown system system /sys/class/oplus_chg/battery/mmi_charging_enable
