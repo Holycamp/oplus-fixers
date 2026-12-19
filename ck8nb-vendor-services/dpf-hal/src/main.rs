@@ -608,11 +608,16 @@ fn fod_watch() {
                     let is_panel_ready = is_doze_off
                         || (is_bl_on && (!IN_DOZE.load(Ordering::SeqCst) || SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst)));
                     if is_panel_ready {
-                        IN_DOZE.store(false, Ordering::SeqCst);
-                        SCREEN_OFF.store(false, Ordering::SeqCst); color_feature::notify_screen_off(false);
-                        arm();
+                        let was_doze = IN_DOZE.swap(false, Ordering::SeqCst);
+                        let was_off = SCREEN_OFF.swap(false, Ordering::SeqCst);
                         let was_pending = WAKE_PENDING.swap(false, Ordering::SeqCst);
-                        if was_pending || (DOWN.load(Ordering::SeqCst) && SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst)) {
+                        if was_doze || was_off {
+                            color_feature::notify_screen_off(false);
+                            arm();
+                        }
+                        if was_pending
+                            || ((was_doze || was_off) && DOWN.load(Ordering::SeqCst) && SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst))
+                        {
                             force_hbm_after_wake();
                         }
                     }
