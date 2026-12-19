@@ -603,11 +603,21 @@ fn fod_watch() {
                         SCREEN_OFF.store(true, Ordering::SeqCst); color_feature::notify_screen_off(true);
                     }
 
-                    // Only clear IN_DOZE/SCREEN_OFF on panel_doze_disable end, or on backlight-on when
-                    // NOT passively sitting in Doze (AOD/SOFOD icon brightness write must keep IN_DOZE=true).
-                    let is_panel_ready = is_doze_off
-                        || (is_bl_on && (!IN_DOZE.load(Ordering::SeqCst) || SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst)));
-                    if is_panel_ready {
+                    if is_doze_off {
+                        IN_DOZE.store(false, Ordering::SeqCst);
+                        // Do NOT fire HBM/arm-pulse on panel_doze_disable end while SOFOD is waking:
+                        // backlight is still 0 here (fires into a dark panel). Wait for is_bl_on below!
+                        if !SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst) {
+                            if SCREEN_OFF.swap(false, Ordering::SeqCst) {
+                                color_feature::notify_screen_off(false);
+                                arm();
+                            }
+                        }
+                    }
+
+                    // Only treat backlight-on as panel ready when NOT passively sitting in Doze
+                    // (AOD/SOFOD icon brightness write must keep IN_DOZE=true).
+                    if is_bl_on && (!IN_DOZE.load(Ordering::SeqCst) || SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst)) {
                         let was_doze = IN_DOZE.swap(false, Ordering::SeqCst);
                         let was_off = SCREEN_OFF.swap(false, Ordering::SeqCst);
                         let was_pending = WAKE_PENDING.swap(false, Ordering::SeqCst);
@@ -615,8 +625,11 @@ fn fod_watch() {
                             color_feature::notify_screen_off(false);
                             arm();
                         }
+                        // Fire HBM + Goodix arm pulse ONCE when backlight actually lights up (never on later ramp steps once LIT=true)
                         if was_pending
-                            || ((was_doze || was_off) && DOWN.load(Ordering::SeqCst) && SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst))
+                            || (DOWN.load(Ordering::SeqCst)
+                                && SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst)
+                                && !LIT.load(Ordering::SeqCst))
                         {
                             force_hbm_after_wake();
                         }

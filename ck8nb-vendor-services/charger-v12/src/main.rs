@@ -448,8 +448,8 @@ fn build_json_update() -> String {
     let fast = if show_decimal { 1 } else { 0 };
 
     format!(
-        "{{\"Update\":{{\"uiIconType\":{},\"uiPower\":{},\"cpaPower\":{},\"fastCharge\":{},\"isSupportSpeedCharge\":1,\"ppsCharging\":{},\"ppsChargePower\":{},\"bypassChgStatus\":{},\"notifyCode\":0,\"batteryRm\":{},\"batteryFcc\":{},\"chargeTimeRemaining\":0,\"otgOnline\":0,\"usbStatus\":0,\"shortCHwStatus\":0,\"shortIcOtpStatus\":0,\"bmsStatus\":0}}}}",
-        icon, power, power, fast, fast, power, bypass, rm, s.fcc_mah
+        "{{\"Update\":{{\"uiIconType\":{},\"uiPower\":{},\"cpaPower\":{},\"fastCharge\":{},\"isSupportSpeedCharge\":1,\"ppsCharging\":0,\"ppsChargePower\":0,\"bypassChgStatus\":{},\"notifyCode\":0,\"batteryRm\":{},\"batteryFcc\":{},\"chargeTimeRemaining\":0,\"otgOnline\":0,\"usbStatus\":0,\"shortCHwStatus\":0,\"shortIcOtpStatus\":0,\"bmsStatus\":0}}}}",
+        icon, power, power, fast, bypass, rm, s.fcc_mah
     )
 }
 
@@ -470,8 +470,8 @@ fn build_exchange_mesg() -> String {
     let show_decimal = s.online && !s.bypass;
     let fast_type = if show_decimal { 300 } else { 0 };
     let vooc_ing = if show_decimal { 1 } else { 0 };
-    let pps_ing = if show_decimal { 1 } else { 0 };
-    let pps_pwr = if show_decimal { s.live_watts.max(68) } else { 0 };
+    let pps_ing = 0;
+    let pps_pwr = 0;
     let usb_in = s.input_ma;
     let ac_on = if s.ac_online { 1 } else { 0 };
     let uisoh_is_100 = if s.soh >= 100 { 1 } else { 0 };
@@ -590,15 +590,14 @@ impl rsbinder::Remotable for ChargerBinderService {
                 // getBattAuthenticate() / getPsyBatteryHmac() -> 1
                 reply_ok_i32(reply, 1)
             }
-            6 | 11 | 24 => {
-                // getBattPPSChgIng() / getBattVoocChgIng() / getFastCharge() -> enabled at any speed for decimal SOC
+            6 | 7 => {
+                // getBattPPSChgIng() / getBattPPSChgPower() -> 0 so SystemUI uses pure native SuperVOOC decimal ring (not PPS)
+                reply_ok_i32(reply, 0)
+            }
+            11 | 24 => {
+                // getBattVoocChgIng() / getFastCharge() -> 1 while charging from any source
                 let s = get_snapshot();
                 reply_ok_i32(reply, if s.online && !s.bypass { 1 } else { 0 })
-            }
-            7 => {
-                // getBattPPSChgPower() -> >=68W while charging so ColorOS decimal SOC shows at any speed
-                let s = get_snapshot();
-                reply_ok_i32(reply, if s.online && !s.bypass { s.live_watts.max(68) } else { 0 })
             }
             9 | 32 | 36 | 37 => {
                 // getBattShortIcOtpStatus / getPsyBatteryNotify / getPsyBatteryShortFeature / getPsyBatteryShortStatus
