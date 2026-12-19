@@ -404,8 +404,15 @@ fn start_panel_wake() {
     }
 }
 
+#[inline]
+fn panel_backlight_is_zero() -> bool {
+    std::fs::read_to_string("/sys/class/leds/lcd-backlight/brightness")
+        .map(|s| s.trim() == "0")
+        .unwrap_or(false)
+}
+
 fn handle_fod_down() {
-    if SCREEN_OFF.load(Ordering::SeqCst) || IN_DOZE.load(Ordering::SeqCst) {
+    if SCREEN_OFF.load(Ordering::SeqCst) || IN_DOZE.load(Ordering::SeqCst) || panel_backlight_is_zero() {
         // SOFOD (Screen OFF / AOD): instant wake + clean post-wake HBM & Goodix pulse
         boost_cpu_for_fod();
         SOFOD_WAKE_ACTIVE.store(true, Ordering::SeqCst);
@@ -585,15 +592,21 @@ fn fod_watch() {
                     let is_fod = contains_bytes(msg, b"fod finger ");
                     let is_mode = contains_bytes(msg, b"core mode change");
                     let is_doze_on = contains_bytes(msg, b"panel_doze_enable");
+                    let is_bl_off = contains_bytes(msg, b"lcm_setbacklight_cmdq level = 0");
                     let is_panel_ready = contains_bytes(msg, b"panel_doze_disable end")
                         || (contains_bytes(msg, b"lcm_setbacklight_cmdq level =")
                             && !contains_bytes(msg, b"level = 0"));
-                    if !is_hbm && !is_fod && !is_mode && !is_doze_on && !is_panel_ready {
+                    if !is_hbm && !is_fod && !is_mode && !is_doze_on && !is_bl_off && !is_panel_ready {
                         continue;
                     }
 
                     if is_doze_on {
                         IN_DOZE.store(true, Ordering::SeqCst);
+                        SCREEN_OFF.store(true, Ordering::SeqCst); color_feature::notify_screen_off(true);
+                    }
+
+                    if is_bl_off {
+                        IN_DOZE.store(false, Ordering::SeqCst);
                         SCREEN_OFF.store(true, Ordering::SeqCst); color_feature::notify_screen_off(true);
                     }
 
