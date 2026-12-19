@@ -367,8 +367,8 @@ fn force_hbm_after_wake() {
                 }
             }
 
-            // Single cold-wake fallback ONLY after 650ms (never interrupts Goodix's 300-500ms capture!)
-            std::thread::sleep(std::time::Duration::from_millis(650));
+            // Single cold-wake fallback after 450ms (right after Goodix's ~350-450ms capture window)
+            std::thread::sleep(std::time::Duration::from_millis(450));
             if !DOWN.load(Ordering::SeqCst) || !SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst) {
                 return;
             }
@@ -764,12 +764,19 @@ fn fod_icon_visibility_watch() {
             let pkt = &buf[..n as usize];
             if contains_bytes(pkt, b"OnScreenFingerprintIcon") {
                 if contains_bytes(pkt, b"Not drawing due to not visible") {
-                    FOD_SHOWN.store(false, Ordering::SeqCst);
+                    let was_shown = FOD_SHOWN.swap(false, Ordering::SeqCst);
+                    let since_wake = now_ms().saturating_sub(LAST_WAKE_MS.load(Ordering::SeqCst));
+                    // Ignore stale INVISIBLE draw events when waking from no-icon SOFOD
+                    // (panel wake alone is ~300ms; real unlock always transitions VISIBLE->INVISIBLE >=480ms after wake)
+                    if !was_shown || (SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst) && since_wake < 480) {
+                        continue;
+                    }
                     handle_fod_up();
                     // Double-check 35ms later in case a racing backlight/reinject write fired right before unlock
                     std::thread::spawn(|| {
                         std::thread::sleep(std::time::Duration::from_millis(35));
                         if !FOD_SHOWN.load(Ordering::SeqCst)
+                            && !SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst)
                             && !SCREEN_OFF.load(Ordering::SeqCst)
                             && !IN_DOZE.load(Ordering::SeqCst)
                         {
