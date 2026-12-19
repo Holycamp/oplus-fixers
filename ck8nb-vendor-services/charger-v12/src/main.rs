@@ -105,6 +105,7 @@ struct ChgSnapshot {
     online: bool,
     ac_online: bool,
     pc_online: bool,
+    #[allow(dead_code)]
     fast_chg: bool,
     bypass: bool,
     cycle: i32,
@@ -441,9 +442,10 @@ fn build_json_update() -> String {
     let s = get_snapshot();
     let rm = (s.cap * s.fcc_mah) / 100;
     let bypass = if s.bypass { 1 } else { 0 };
-    let icon = if s.fast_chg { 3 } else { 0 };
-    let power = s.live_watts;
-    let fast = if s.fast_chg { 1 } else { 0 };
+    let show_decimal = s.online && !s.bypass;
+    let icon = if show_decimal { 3 } else { 0 };
+    let power = if show_decimal { s.live_watts.max(68) } else { 0 };
+    let fast = if show_decimal { 1 } else { 0 };
 
     format!(
         "{{\"Update\":{{\"uiIconType\":{},\"uiPower\":{},\"cpaPower\":{},\"fastCharge\":{},\"isSupportSpeedCharge\":1,\"ppsCharging\":{},\"ppsChargePower\":{},\"bypassChgStatus\":{},\"notifyCode\":0,\"batteryRm\":{},\"batteryFcc\":{},\"chargeTimeRemaining\":0,\"otgOnline\":0,\"usbStatus\":0,\"shortCHwStatus\":0,\"shortIcOtpStatus\":0,\"bmsStatus\":0}}}}",
@@ -465,10 +467,11 @@ fn build_soh_mesg() -> String {
 fn build_exchange_mesg() -> String {
     let s = get_snapshot();
     let rm = (s.cap * s.fcc_mah) / 100;
-    let fast_type = if s.fast_chg { 3 } else { 0 };
-    let vooc_ing = if s.fast_chg { 1 } else { 0 };
-    let pps_ing = if s.fast_chg { 1 } else { 0 };
-    let pps_pwr = s.live_watts;
+    let show_decimal = s.online && !s.bypass;
+    let fast_type = if show_decimal { 3 } else { 0 };
+    let vooc_ing = if show_decimal { 1 } else { 0 };
+    let pps_ing = if show_decimal { 1 } else { 0 };
+    let pps_pwr = if show_decimal { s.live_watts.max(68) } else { 0 };
     let usb_in = s.input_ma;
     let ac_on = if s.ac_online { 1 } else { 0 };
     let uisoh_is_100 = if s.soh >= 100 { 1 } else { 0 };
@@ -538,7 +541,8 @@ impl rsbinder::Remotable for ChargerBinderService {
             }
             76 => {
                 // healthd_update_ui_soc_decimal() -> String
-                let s = if get_snapshot().online { "5000+0" } else { "0,0" };
+                let snap = get_snapshot();
+                let s = if snap.online && !snap.bypass { "5000+0" } else { "0,0" };
                 reply_ok_str(reply, s)
             }
             79 | 126 => {
@@ -560,12 +564,14 @@ impl rsbinder::Remotable for ChargerBinderService {
                 if arg1.contains("Update") || cmd == 30 {
                     return reply_ok_str(reply, &build_json_update());
                 }
+                let show_decimal = s.online && !s.bypass;
                 match cmd {
-                    0 => reply_ok_str(reply, if s.fast_chg { "3" } else if s.online { "1" } else { "0" }),
-                    4 | 20 => reply_ok_str(reply, &s.live_watts.to_string()), // cmd 4 verified: isMatchWattage()
+                    0 => reply_ok_str(reply, if show_decimal { "3" } else { "0" }),
+                    1 | 2 | 3 | 4 => reply_ok_str(reply, if show_decimal { "68" } else { "0" }), // force decimal SOC at any speed
+                    20 => reply_ok_str(reply, if show_decimal { &s.live_watts.max(68).to_string() } else { "0" }),
                     6 | 40 => reply_ok_str(reply, "1"),
+                    31 => reply_ok_str(reply, "0"), // 0 -> OplusBatteryService uses Update JSON cleanly (no unknown error)
                     21 => reply_ok_str(reply, "0"), // cmd 21 verified: ChargeHelper.isSiliconBattery() -> false
-                    31 => reply_ok_str(reply, "0"), // cmd 31 verified: chargerInfoUpdateSupported (0 -> uses Update JSON)
                     14 => reply_ok_str(reply, "0,0,0"),
                     24 | 25 | 26 | 33 => reply_ok_str(reply, if s.bypass { "1" } else { "0" }),
                     _ => reply_ok_str(reply, "0"),
@@ -583,13 +589,14 @@ impl rsbinder::Remotable for ChargerBinderService {
                 reply_ok_i32(reply, 1)
             }
             6 | 11 | 24 => {
-                // getBattPPSChgIng() / getBattVoocChgIng() / getFastCharge()
+                // getBattPPSChgIng() / getBattVoocChgIng() / getFastCharge() -> enabled at any speed for decimal SOC
                 let s = get_snapshot();
-                reply_ok_i32(reply, if s.online && s.fast_chg { 1 } else { 0 })
+                reply_ok_i32(reply, if s.online && !s.bypass { 1 } else { 0 })
             }
             7 => {
-                // getBattPPSChgPower() -> real live watts
-                reply_ok_i32(reply, get_snapshot().live_watts)
+                // getBattPPSChgPower() -> >=68W while charging so ColorOS decimal SOC shows at any speed
+                let s = get_snapshot();
+                reply_ok_i32(reply, if s.online && !s.bypass { s.live_watts.max(68) } else { 0 })
             }
             9 | 32 | 36 | 37 => {
                 // getBattShortIcOtpStatus / getPsyBatteryNotify / getPsyBatteryShortFeature / getPsyBatteryShortStatus
@@ -629,9 +636,9 @@ impl rsbinder::Remotable for ChargerBinderService {
                 reply_ok_i32(reply, get_snapshot().temp)
             }
             40 | 41 => {
-                // getPsyChargeTech() / getPsyFastChgType() (3 = SuperVOOC)
+                // getPsyChargeTech() / getPsyFastChgType() (3 = SuperVOOC at any speed for decimal SOC)
                 let s = get_snapshot();
-                reply_ok_i32(reply, if s.online && s.fast_chg { 3 } else { 0 })
+                reply_ok_i32(reply, if s.online && !s.bypass { 3 } else { 0 })
             }
             42 | 60 => {
                 // getPsyInputCurrent() / getUsbInputCurrentNow() (real mA)
@@ -717,7 +724,7 @@ impl rsbinder::Remotable for ChargerBinderService {
 }
 
 fn main() {
-    log_info("OplusChargerV12 v12.12 (DEX-Verified V12 Table + ta_power 33W/2W + Decimal SOC + Safe Bypass) starting");
+    log_info("OplusChargerV12 v12.13 (DEX-Verified V12 Table + Any-Speed Decimal SOC + Real SOH + Safe Bypass) starting");
     for &p in BYPASS_PATHS {
         let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o666));
     }
