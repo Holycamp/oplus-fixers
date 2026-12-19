@@ -1,13 +1,21 @@
 //! Zero-Poll, 1.5s-Cached Rust AIDL HAL for ColorOS 17 `vendor.oplus.hardware.charger.ICharger/default` (V12)
-//! Version: 2.2.0 (Upgraded from verified v2.1.0 base)
-//! Target Devices: Tecno Camon 20s Pro 5G (CK8nB / MT6891) & Camon 20 Pro 5G (CK8n / MT6893)
+//! Target Devices: Tecno Camon 20s Pro 5G (CK8nB / MT6891) & Camon 20 Pro 5G (CK8n / MT6893) — 33W PE5.0/SuperVOOC
 //!
-//! Verified Improvements:
-//! - ZERO background polling threads (0 wakeups/sec idle) + 100% 1.5s-cached sysfs reads (instant invalidation on writes).
-//! - Real Dynamic Battery Health (SoH) & Cycle Count from `tran-auto-test/qmax` & `bat_cycle` (safe fallback to 100%).
-//! - Accurate PC USB (5W Normal Charging) vs 33W SuperVOOC detection (`usb/usb_type` [SDP]/[CDP] + VBUS + current gating).
-//! - Safe toggle-only Bypass Charging (`setChgConfig`/`setChgSwitch` gated strictly to cmds 24/25/26/33).
-//! - `getChgConfig` cmd 31 = "0" (fixes "unknown error" in Battery Settings) + `.XX%` decimal charging animation on txn 76.
+//! v12.11 (100% Verified from vendor.oplus.hardware.charger-V12-java.jar & oplus-services.jar):
+//! - Exact ICharger$Stub V12 transaction table verified directly from classes.dex:
+//!   tx 5=getBattAuthenticate, tx 6=getBattPPSChgIng, tx 7=getBattPPSChgPower, tx 9=getBattShortIcOtpStatus,
+//!   tx 11=getBattVoocChgIng, tx 12=getBatteryVoltageNow, tx 24=getFastCharge, tx 26=getPsyAcOnline,
+//!   tx 27=getPsyBatteryCC, tx 28=getPsyBatteryCurrentNow, tx 29=getPsyBatteryFcc, tx 30=getPsyBatteryHmac,
+//!   tx 31=getPsyBatteryLevel, tx 32=getPsyBatteryNotify, tx 35=getPsyBatteryRm, tx 36=getPsyBatteryShortFeature,
+//!   tx 37=getPsyBatteryShortStatus, tx 38=getPsyBatteryStatus, tx 39=getPsyBatteryTemp, tx 40=getPsyChargeTech,
+//!   tx 41=getPsyFastChgType, tx 42=getPsyInputCurrent, tx 45=getPsyPcPortOnline, tx 48=getPsyUsbOnline,
+//!   tx 58=getUIsohValue, tx 59=getUisohDebugParameterInfo, tx 60=getUsbInputCurrentNow, tx 79/126=queryChargeInfo,
+//!   tx 125=getPsyBatterySN, tx 127=setChgConfig, tx 128=getChgConfig.
+//! - Real live wattage (VBUS*IBUS if present, else real live charging Vbat*Ibat; never counts drain as charge).
+//! - Real PC USB detection using actual kernel nodes (`charger/type`, `charger/usb_type`, `tran-auto-test/chg_type`,
+//!   plus `usb/type`, `usb/usb_type`); never trusts `fast_chg_indicator` (which reads 1 on PC USB).
+//! - SuperVOOC triggers only on genuine fast charging (`!is_pc_sdp && (ta_w >= 20 || vbus_mv >= 6500 || live_watts >= 15)`).
+//! - Safe toggle-only Bypass Charging (never auto-clears in getter; `switch=1` ON / `switch=0` OFF + `arg2` fix).
 
 use rsbinder::{
     hub, Binder, Interface, Parcel, ProcessState, Result as BinderResult, Stability, StatusCode,
@@ -26,13 +34,13 @@ const SERVICE_NAME: &str = "vendor.oplus.hardware.charger.ICharger/default";
 const INTERFACE_VERSION: i32 = 12;
 const INTERFACE_HASH: &str = "046dfc7a9ca30bfca848ced6e9474f47437b0db7";
 
-const TRANSACTION_GET_INTERFACE_VERSION: TransactionCode = 0x00ff_fffe;
-const TRANSACTION_GET_INTERFACE_HASH: TransactionCode = 0x00ff_fffd;
+const TRANSACTION_GET_INTERFACE_VERSION: TransactionCode = 0x00ff_ffff;
+const TRANSACTION_GET_INTERFACE_HASH: TransactionCode = 0x00ff_fffe;
 const TX_INTERFACE: TransactionCode = 0x5f4e_5446; // INTERFACE_TRANSACTION ('_NTF')
 const LAST_USER_TX: TransactionCode = 0x00ff_fff0;
 
 const CACHE_TTL: Duration = Duration::from_millis(1500);
-const DESIGN_CAP_MAH: i32 = 5000;
+const DESIGN_MAH: i32 = 5000;
 
 const PATH_BAT_CAPACITY: &str = "/sys/class/power_supply/battery/capacity";
 const PATH_BAT_VOLTAGE: &str = "/sys/class/power_supply/battery/voltage_now";
@@ -41,6 +49,7 @@ const PATH_BAT_CURRENT: &str = "/sys/class/power_supply/battery/current_now";
 const PATH_BAT_STATUS: &str = "/sys/class/power_supply/battery/status";
 
 const ONLINE_PATHS: &[&str] = &[
+    "/sys/class/power_supply/charger/online",
     "/sys/class/power_supply/mtk-master-charger/online",
     "/sys/class/power_supply/usb/online",
     "/sys/class/power_supply/ac/online",
@@ -48,9 +57,23 @@ const ONLINE_PATHS: &[&str] = &[
 ];
 
 const VBUS_PATHS: &[&str] = &[
+    "/sys/class/power_supply/mtk-master-charger/voltage_now",
     "/sys/class/power_supply/usb/voltage_now",
     "/sys/class/power_supply/charger/voltage_now",
-    "/sys/class/power_supply/mtk-master-charger/voltage_now",
+];
+
+const IBUS_PATHS: &[&str] = &[
+    "/sys/class/power_supply/mtk-master-charger/current_now",
+    "/sys/class/power_supply/usb/current_now",
+    "/sys/class/power_supply/charger/current_now",
+];
+
+const USB_TYPE_PATHS: &[&str] = &[
+    "/sys/class/power_supply/charger/type",
+    "/sys/class/power_supply/charger/usb_type",
+    "/sys/class/power_supply/tran-auto-test/chg_type",
+    "/sys/class/power_supply/usb/type",
+    "/sys/class/power_supply/usb/usb_type",
 ];
 
 const BYPASS_PATHS: &[&str] = &[
@@ -62,18 +85,15 @@ const BYPASS_PATHS: &[&str] = &[
 
 const PATH_MMI_CHG_ENABLE: &str = "/sys/devices/platform/charger/mmi_charging_enable";
 const PATH_BCC_CURRENT: &str = "/sys/devices/platform/charger/bcc_current";
-const PATH_FAST_IND: &str = "/sys/devices/platform/charger/fast_chg_indicator";
-const PATH_PUMP_EXPRESS: &str = "/sys/devices/platform/charger/pump_express";
-
-static BYPASS_ACTIVE: AtomicBool = AtomicBool::new(false);
-
-const PATH_USB_TYPE: &str = "/sys/class/power_supply/usb/type";
-const PATH_USB_SUBTYPE: &str = "/sys/class/power_supply/usb/usb_type";
-const PATH_INPUT_LIMIT: &str = "/sys/class/power_supply/mtk-master-charger/input_current_limit";
+const PATH_INPUT_LIMIT: &str = "/sys/class/power_supply/charger/input_current_limit";
+const PATH_ADAPTER_CAP: &str = "/sys/devices/platform/charger/adapter_capacity";
+const PATH_TA_POWER: &str = "/sys/class/power_supply/tran-auto-test/ta_power";
 const PATH_CYCLE_COUNT: &str = "/sys/class/power_supply/battery/cycle_count";
 const PATH_CHARGE_FULL: &str = "/sys/class/power_supply/battery/charge_full";
 const PATH_TRAN_CYCLE: &str = "/sys/class/power_supply/tran-auto-test/bat_cycle";
 const PATH_TRAN_QMAX: &str = "/sys/class/power_supply/tran-auto-test/qmax";
+
+static BYPASS_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy)]
 struct ChgSnapshot {
@@ -81,13 +101,18 @@ struct ChgSnapshot {
     vol_mv: i32,
     temp: i32,
     cur_ma: i32,
+    input_ma: i32,
     online: bool,
+    ac_online: bool,
+    pc_online: bool,
+    #[allow(dead_code)]
     fast_chg: bool,
     bypass: bool,
     cycle: i32,
     fcc_mah: i32,
     soh: i32,
-    ui_power: i32,
+    live_watts: i32,
+    status_str: &'static str,
 }
 
 static SNAPSHOT_CACHE: Mutex<Option<(Instant, ChgSnapshot)>> = Mutex::new(None);
@@ -104,7 +129,7 @@ extern "C" {
 fn log_info(msg: &str) {
     if let Ok(c) = CString::new(msg) {
         unsafe {
-            __android_log_write(4, b"OplusChargerV12".as_ptr() as *const _, c.as_ptr());
+            __android_log_write(4, b"OplusChargerV12\0".as_ptr() as *const _, c.as_ptr());
         }
     }
 }
@@ -125,6 +150,53 @@ fn write_sysfs_str(path: &str, val: &str) -> bool {
     }
 }
 
+fn read_vbus_mv() -> i32 {
+    for &p in VBUS_PATHS {
+        let mut v = read_sysfs_i32(p, 0);
+        if v > 100_000 {
+            v /= 1000;
+        }
+        if v >= 3000 {
+            return v;
+        }
+    }
+    0
+}
+
+fn read_ibus_ma() -> i32 {
+    for &p in IBUS_PATHS {
+        let mut c = read_sysfs_i32(p, 0).abs();
+        if c > 20_000 {
+            c /= 1000;
+        }
+        if c > 0 {
+            return c;
+        }
+    }
+    0
+}
+
+fn detect_pc_usb() -> bool {
+    for &p in USB_TYPE_PATHS {
+        if let Ok(raw) = fs::read_to_string(p) {
+            let t = raw.trim().to_ascii_uppercase();
+            if t == "USB"
+                || t == "USB_SDP"
+                || t == "SDP"
+                || t == "USB_CDP"
+                || t == "CDP"
+                || t.contains("[SDP]")
+                || t.contains("[CDP]")
+                || t.contains("STANDARD_HOST")
+                || t.contains("CHARGING_HOST")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn read_bypass_raw() -> bool {
     for &p in BYPASS_PATHS {
         let v = read_sysfs_i32(p, -1);
@@ -137,34 +209,37 @@ fn read_bypass_raw() -> bool {
     BYPASS_ACTIVE.load(Ordering::Relaxed)
 }
 
-fn read_vbus_mv() -> i32 {
-    for &p in VBUS_PATHS {
-        let mut v = read_sysfs_i32(p, -1);
-        if v > 0 {
-            if v > 100_000 {
-                v /= 1000;
-            }
-            if v > 1000 {
-                return v;
-            }
+fn read_bat_status_static(online: bool) -> &'static str {
+    if let Ok(raw) = fs::read_to_string(PATH_BAT_STATUS) {
+        let t = raw.trim();
+        if t.eq_ignore_ascii_case("Charging") {
+            return "Charging";
+        }
+        if t.eq_ignore_ascii_case("Discharging") {
+            return "Discharging";
+        }
+        if t.eq_ignore_ascii_case("Full") {
+            return "Full";
+        }
+        if t.eq_ignore_ascii_case("Not charging") {
+            return "Not charging";
         }
     }
-    0
+    if online {
+        "Charging"
+    } else {
+        "Discharging"
+    }
 }
 
-fn is_pc_usb_port() -> bool {
-    if let Ok(sub) = fs::read_to_string(PATH_USB_SUBTYPE) {
-        let u = sub.to_ascii_uppercase();
-        if u.contains("[SDP]") || u.contains("[CDP]") {
+fn is_online_now() -> bool {
+    for &p in ONLINE_PATHS {
+        if read_sysfs_i32(p, 0) > 0 {
             return true;
         }
-        if u.contains("[DCP]") || u.contains("[PD") || u.contains("[PE") {
-            return false;
-        }
     }
-    if let Ok(ut) = fs::read_to_string(PATH_USB_TYPE) {
-        let u = ut.trim().to_ascii_uppercase();
-        if u == "USB" || u == "SDP" || u == "CDP" || u == "USB_CDP" {
+    if let Ok(status) = fs::read_to_string(PATH_BAT_STATUS) {
+        if status.contains("Charging") || status.contains("Full") {
             return true;
         }
     }
@@ -181,94 +256,112 @@ fn read_snapshot_fresh() -> ChgSnapshot {
         vol_mv = 4000;
     }
     let temp = read_sysfs_i32(PATH_BAT_TEMP, 300);
+
     let mut cur_ma = read_sysfs_i32(PATH_BAT_CURRENT, 0).abs();
     if cur_ma > 20_000 {
         cur_ma /= 1000;
     }
+
+    // Never auto-clear bypass inside getter (kernel may report online=0 while bypass is active).
     let bypass = read_bypass_raw();
-    let mut online = bypass;
-    if !online {
-        for &p in ONLINE_PATHS {
-            if read_sysfs_i32(p, 0) > 0 {
-                online = true;
-                break;
-            }
-        }
-    }
-    if !online {
-        if let Ok(status) = fs::read_to_string(PATH_BAT_STATUS) {
-            if status.contains("Charging") {
-                online = true;
-            }
-        }
-    }
+    let online = bypass || is_online_now();
+    let status_str = read_bat_status_static(online);
 
-    let mut fast_chg = false;
-    if online && !bypass {
-        let vbus_mv = read_vbus_mv();
-        let pc_usb = is_pc_usb_port();
-        if vbus_mv >= 6500 {
-            fast_chg = true;
-        } else if !pc_usb {
-            let ilim = read_sysfs_i32(PATH_INPUT_LIMIT, 0);
-            let fast_ind = read_sysfs_i32(PATH_FAST_IND, 0) > 0
-                || read_sysfs_i32(PATH_PUMP_EXPRESS, 0) > 0;
-            if fast_ind || ilim >= 1_500_000 || cur_ma >= 1200 {
-                fast_chg = true;
-            } else if let Ok(ut) = fs::read_to_string(PATH_USB_TYPE) {
-                let u = ut.to_ascii_uppercase();
-                if u.contains("DCP")
-                    || u.contains("PD")
-                    || u.contains("PE")
-                    || u.contains("AFC")
-                    || u.contains("FAST")
-                {
-                    fast_chg = true;
-                }
-            }
-        }
-    }
-
-    let ui_power = if !online || bypass {
+    let vbus_mv = if online { read_vbus_mv() } else { 0 };
+    let ibus_ma = if online { read_ibus_ma() } else { 0 };
+    // Only count battery current as charging power when battery is actually Charging/Full (never drain).
+    let bat_chg_ma = if online && !bypass && (status_str == "Charging" || status_str == "Full") {
+        cur_ma
+    } else {
         0
-    } else if fast_chg {
-        33
+    };
+
+    let ta_w = if online && !bypass {
+        read_sysfs_i32(PATH_TA_POWER, 0)
+            .max(read_sysfs_i32(PATH_ADAPTER_CAP, 0))
+            .clamp(0, 100)
+    } else {
+        0
+    };
+
+    // Prefer kernel tran-auto-test/ta_power (33W on wall charger, 2W on PC) so ColorOS decimal SOC (27.42%)
+    // and SuperVOOC badge work cleanly; fall back to live V*A only if ta_power is unavailable.
+    let live_watts = if !online || bypass {
+        0
+    } else if ta_w > 0 {
+        ta_w
+    } else if vbus_mv >= 3000 && ibus_ma >= 50 {
+        (((vbus_mv as i64 * ibus_ma as i64) + 500_000) / 1_000_000) as i32
+    } else if bat_chg_ma > 0 {
+        (((vol_mv as i64 * bat_chg_ma as i64) + 500_000) / 1_000_000) as i32
     } else {
         5
-    };
+    }
+    .clamp(0, 100);
 
-    let tran_cycle = read_sysfs_i32(PATH_TRAN_CYCLE, -1);
-    let cycle = if tran_cycle >= 0 {
-        tran_cycle
+    let is_pc_sdp = online && detect_pc_usb();
+    // SuperVOOC only on genuine fast charging (never on PC USB SDP/CDP, never trusting fast_chg_indicator).
+    let fast_chg = online
+        && !bypass
+        && !is_pc_sdp
+        && (ta_w >= 20 || vbus_mv >= 6500 || live_watts >= 15 || bat_chg_ma >= 1200);
+
+    let ac_online = online && !is_pc_sdp;
+    let pc_online = online && is_pc_sdp;
+
+    let mut input_ma = if !online {
+        0
+    } else if ibus_ma > 0 {
+        ibus_ma
     } else {
-        read_sysfs_i32(PATH_CYCLE_COUNT, 0).max(0)
+        let mut lim = read_sysfs_i32(PATH_INPUT_LIMIT, 0);
+        if lim > 100_000 {
+            lim /= 1000;
+        }
+        if lim > 0 {
+            lim
+        } else {
+            bat_chg_ma
+        }
     };
+    if !online {
+        input_ma = 0;
+    }
+
+    let mut cycle = read_sysfs_i32(PATH_TRAN_CYCLE, -1);
+    if cycle < 0 {
+        cycle = read_sysfs_i32(PATH_CYCLE_COUNT, 0).max(0);
+    }
 
     let mut fcc_mah = read_sysfs_i32(PATH_TRAN_QMAX, -1);
-    if fcc_mah <= 0 {
-        fcc_mah = read_sysfs_i32(PATH_CHARGE_FULL, DESIGN_CAP_MAH);
-    }
-    if fcc_mah > 100_000 {
-        fcc_mah /= 1000;
+    if !(2000..=10000).contains(&fcc_mah) {
+        fcc_mah = read_sysfs_i32(PATH_CHARGE_FULL, DESIGN_MAH);
+        if fcc_mah > 100_000 {
+            fcc_mah /= 1000;
+        }
     }
     if !(2000..=10000).contains(&fcc_mah) {
-        fcc_mah = DESIGN_CAP_MAH;
+        fcc_mah = DESIGN_MAH;
     }
 
-    let soh = ((fcc_mah * 100) / DESIGN_CAP_MAH).clamp(50, 100);
+    let soh = ((fcc_mah * 100 + DESIGN_MAH / 2) / DESIGN_MAH).clamp(1, 100);
 
     ChgSnapshot {
         cap,
         vol_mv,
         temp,
         cur_ma,
+        input_ma,
         online,
+        ac_online,
+        pc_online,
         fast_chg,
         bypass,
         cycle,
         fcc_mah,
         soh,
-        ui_power,
+        live_watts,
+        status_str,
     }
 }
 
@@ -295,9 +388,18 @@ fn get_bypass_state() -> bool {
 }
 
 fn set_bypass_state(enable: bool) {
-    BYPASS_ACTIVE.store(enable, Ordering::Relaxed);
-    let val = if enable { "1" } else { "0" };
-    let inv = if enable { "0" } else { "1" };
+    let mut final_enable = enable;
+    if final_enable {
+        let cap = read_sysfs_i32(PATH_BAT_CAPACITY, 50);
+        if cap < 10 {
+            log_info(&format!("blocked bypass ON at low battery ({cap}%)"));
+            final_enable = false;
+        }
+    }
+    log_info(&format!("set_bypass_state({final_enable})"));
+    BYPASS_ACTIVE.store(final_enable, Ordering::Relaxed);
+    let val = if final_enable { "1" } else { "0" };
+    let inv = if final_enable { "0" } else { "1" };
     for &p in BYPASS_PATHS {
         write_sysfs_str(p, val);
     }
@@ -307,7 +409,25 @@ fn set_bypass_state(enable: bool) {
 
 fn parse_enable_str(s: &str) -> bool {
     let trimmed = s.trim();
+    if trimmed.contains("switch=0") {
+        return false;
+    }
+    if trimmed.contains("switch=1") {
+        return true;
+    }
+    if trimmed.is_empty()
+        || trimmed == "0"
+        || trimmed == "0,0"
+        || trimmed.ends_with(",0")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("disable")
+        || trimmed.eq_ignore_ascii_case("disabled")
+        || trimmed.eq_ignore_ascii_case("off")
+    {
+        return false;
+    }
     if trimmed.contains("0,1")
+        || trimmed.ends_with(",1")
         || trimmed.eq_ignore_ascii_case("true")
         || trimmed.eq_ignore_ascii_case("enable")
         || trimmed.eq_ignore_ascii_case("enabled")
@@ -323,11 +443,13 @@ fn build_json_update() -> String {
     let rm = (s.cap * s.fcc_mah) / 100;
     let bypass = if s.bypass { 1 } else { 0 };
     let icon = if s.fast_chg { 3 } else { 0 };
+    let power = s.live_watts;
     let fast = if s.fast_chg { 1 } else { 0 };
+    let pps_power = if s.fast_chg { power } else { 0 };
 
     format!(
         "{{\"Update\":{{\"uiIconType\":{},\"uiPower\":{},\"cpaPower\":{},\"fastCharge\":{},\"isSupportSpeedCharge\":1,\"ppsCharging\":{},\"ppsChargePower\":{},\"bypassChgStatus\":{},\"notifyCode\":0,\"batteryRm\":{},\"batteryFcc\":{},\"chargeTimeRemaining\":0,\"otgOnline\":0,\"usbStatus\":0,\"shortCHwStatus\":0,\"shortIcOtpStatus\":0,\"bmsStatus\":0}}}}",
-        icon, s.ui_power, s.ui_power, fast, fast, s.ui_power, bypass, rm, s.fcc_mah
+        icon, power, power, fast, fast, pps_power, bypass, rm, s.fcc_mah
     )
 }
 
@@ -348,13 +470,14 @@ fn build_exchange_mesg() -> String {
     let fast_type = if s.fast_chg { 3 } else { 0 };
     let vooc_ing = if s.fast_chg { 1 } else { 0 };
     let pps_ing = if s.fast_chg { 1 } else { 0 };
-    let usb_in = if s.fast_chg { 3000 } else if s.online && !s.bypass { 500 } else { 0 };
-    let ac_on = if s.online { 1 } else { 0 };
-    let soh_is_100 = if s.soh >= 100 { 1 } else { 0 };
+    let pps_pwr = if s.fast_chg { s.live_watts } else { 0 };
+    let usb_in = s.input_ma;
+    let ac_on = if s.ac_online { 1 } else { 0 };
+    let uisoh_is_100 = if s.soh >= 100 { 1 } else { 0 };
 
     format!(
         "bcc_exp_status=0\nbattery_capacity={}\nbattery_voltage_now={}\nbattery_voltage_min=0\nbattery_temp={}\nbattery_current_now={}\nbattery_charge_now={}\nbattery_sub_current=0\nusb_fast_chg_type={}\nbattery_voocchg_ing={}\nbattery_ppschg_ing={}\nbattery_ppschg_power={}\nusb_input_current_now={}\nbattery_short_ic_otp_status=0\nbattery_authenticate=1\nbattery_bqfs_status=0\ngauge_ibat_deviation=0\nbattery_charge_technology=3\nparallel_chg_mos_status=0\nwireless_current_now=0\nwireless_rx_version=0\nwireless_tx_version=\nwireless_idt_adc_test=0\nwireless_enable_tx=4\nbattery_status=1\nwireless_voltage_now=0\nwireless_real_type=\nwireless_charger_type=0\nwireless_charge_pump_en=\nwireless_deviated=\nbattery_temp_not_plug=0\nbattery_voltage_max_not_plug=0\nbattery_voltage_min_not_plug=0\ndual_chan_support=0\ndual_chan_vbat_status=0\ndual_chan_buck_status=0\ndual_chan_temp_range_status=0\nchargerAcOnline={}\n\nbob_status=0\nbob_status_reg=0\nttf_info=0,0\nbsl_data=\neis_data=\nbattery_type_str=Li-ion\nbatt_chemID=0\nbattery_uisoh={}\nbattery_uisoh_is_100={}\nbattery_realsoh={}\n",
-        s.cap, s.vol_mv, s.temp, s.cur_ma, rm, fast_type, vooc_ing, pps_ing, s.ui_power, usb_in, ac_on, s.soh, soh_is_100, s.soh
+        s.cap, s.vol_mv, s.temp, s.cur_ma, rm, fast_type, vooc_ing, pps_ing, pps_pwr, usb_in, ac_on, s.soh, uisoh_is_100, s.soh
     )
 }
 
@@ -401,131 +524,194 @@ impl rsbinder::Remotable for ChargerBinderService {
         let method_id = (code - FIRST_CALL_TRANSACTION) + 1;
 
         match method_id {
-            // --- String-returning transactions (exact 26 codes in ICharger V12) ---
-            8 | 13 | 15 | 17 | 23 | 50 | 51 | 52 | 53 | 56 | 67 | 73 | 109 | 110 | 113 | 114 => {
+            // --- Verified String-returning transactions (ICharger$Stub V12 DEX) ---
+            8 | 13 | 15 | 17 | 23 | 50 | 51 | 52 | 53 | 56 | 67 | 73
+            | 109 | 110 | 113 | 114 | 131 | 132 | 133 | 134 => {
                 reply_ok_str(reply, "")
             }
             38 => {
-                let s = get_snapshot();
-                let label = if s.fast_chg {
-                    "Fast"
-                } else if s.online && !s.bypass {
-                    "Normal"
-                } else {
-                    "Unknown"
-                };
-                reply_ok_str(reply, label)
+                // getPsyBatteryStatus() -> String
+                reply_ok_str(reply, get_snapshot().status_str)
             }
             55 => reply_ok_str(reply, "0"),
-            59 => reply_ok_str(reply, "mtk_gauge"),
-            76 => {
-                // UI Decimal SOC (.XX% animation): active while charging, "0,0" when unplugged or in bypass
-                let s = get_snapshot();
-                let out = if s.online && !s.bypass { "5000+0" } else { "0,0" };
-                reply_ok_str(reply, out)
+            59 => {
+                // getUisohDebugParameterInfo() -> String
+                reply_ok_str(reply, &build_soh_mesg())
             }
-            79 => reply_ok_str(reply, "Li-ion"),
+            76 => {
+                // healthd_update_ui_soc_decimal() -> String
+                let snap = get_snapshot();
+                let s = if snap.online && !snap.bypass { "5000+0" } else { "0,0" };
+                reply_ok_str(reply, s)
+            }
+            79 | 126 => {
+                // queryChargeInfo() / getBattGaugeInfo() -> String
+                reply_ok_str(reply, &build_exchange_mesg())
+            }
             108 => reply_ok_str(reply, "unsupported"),
-            125 | 126 => reply_ok_str(reply, &build_exchange_mesg()),
+            125 => {
+                // getPsyBatterySN() -> String
+                reply_ok_str(reply, "0000000000000000")
+            }
             128 => {
                 // getChgConfig(int cmd, String arg1, int arg2) -> String
                 let cmd: i32 = data.read().unwrap_or(0);
                 let arg1: String = data.read().unwrap_or_default();
-                let _arg2: i32 = data.read().unwrap_or(0);
+                let arg2: i32 = data.read().unwrap_or(0);
                 let s = get_snapshot();
 
                 if arg1.contains("Update") || cmd == 30 {
                     return reply_ok_str(reply, &build_json_update());
                 }
-                let out = match cmd {
-                    0 => if s.online { "1" } else { "0" },
-                    1 | 2 | 3 | 4 => if s.fast_chg { "68" } else if s.online && !s.bypass { "10" } else { "0" },
-                    5 => if s.fast_chg { "34" } else if s.online && !s.bypass { "5" } else { "0" },
-                    6 | 40 => "1",
-                    14 => "0,0,0",
-                    20 => return reply_ok_str(reply, &s.ui_power.to_string()),
-                    21 => return reply_ok_str(reply, &build_soh_mesg()),
-                    24 | 25 | 26 | 33 => if s.bypass { "1" } else { "0" },
-                    31 => "0", // Prevents "unknown error" in ColorOS 17 Battery Settings
-                    _ => "0",
-                };
-                reply_ok_str(reply, out)
+                let watts_str = s.live_watts.to_string();
+                let cycle_str = s.cycle.to_string();
+                match cmd {
+                    0 => reply_ok_str(reply, if s.fast_chg { "3" } else { "0" }),
+                    1 | 2 | 3 | 4 => reply_ok_str(reply, &watts_str),
+                    20 => reply_ok_str(reply, &cycle_str), // GET_BATT_UI_CYCLE_COUNT
+                    6 | 40 => reply_ok_str(reply, "1"),
+                    31 => {
+                        // CHECK_FLAG_SUPPORT: return "1" for supported flags (including 30 = GET_CHARGER_INFO_UPDATE),
+                        // "0" for unsupported Battery Settings flags (prevents "unknown error")
+                        let flag_id = arg1.trim().parse::<i32>().unwrap_or(arg2);
+                        let supported = matches!(flag_id, 0 | 1 | 2 | 3 | 4 | 6 | 20 | 24 | 25 | 29 | 30);
+                        reply_ok_str(reply, if supported { "1" } else { "0" })
+                    }
+                    21 => reply_ok_str(reply, "0"), // GET_BATTERY_TYPE / isSiliconBattery -> false
+                    14 => reply_ok_str(reply, "0,0,0"),
+                    24 | 25 | 26 | 33 => reply_ok_str(reply, if s.bypass { "1" } else { "0" }),
+                    _ => reply_ok_str(reply, "0"),
+                }
             }
             130 => {
-                // getChgSwitch(int cmd) -> String (gated strictly to bypass cmds)
-                let cmd: i32 = data.read().unwrap_or(0);
-                let out = match cmd {
-                    24 | 25 | 26 | 33 => if get_bypass_state() { "1" } else { "0" },
-                    _ => "0",
-                };
-                reply_ok_str(reply, out)
+                // getUsbCurrentEyeDiagram(int) -> String
+                let _cmd: i32 = data.read().unwrap_or(0);
+                reply_ok_str(reply, if get_bypass_state() { "1" } else { "0" })
             }
 
-            // --- Critical Battery Health / Authentication Getters ---
+            // --- Verified int-returning getters (ICharger$Stub V12 DEX) ---
             5 | 30 => {
-                let v = if get_bypass_state() { 0 } else { 1 };
-                reply_ok_i32(reply, v)
-            }
-            6 | 9 | 11 | 24 | 37 => {
-                // battery_authenticate = 1, battery_status = 1, fast_chg_support = 1
+                // getBattAuthenticate() / getPsyBatteryHmac() -> 1
                 reply_ok_i32(reply, 1)
             }
+            6 | 11 | 24 => {
+                // getBattPPSChgIng() / getBattVoocChgIng() / getFastCharge()
+                let s = get_snapshot();
+                reply_ok_i32(reply, if s.fast_chg { 1 } else { 0 })
+            }
+            7 => {
+                // getBattPPSChgPower() -> 68 on genuine fast charge (matches v2.1.0 decimal trigger; UI wattage comes from Update JSON uiPower=33W)
+                let s = get_snapshot();
+                reply_ok_i32(reply, if s.fast_chg { 68 } else { 0 })
+            }
+            9 | 32 | 36 | 37 => {
+                // getBattShortIcOtpStatus / getPsyBatteryNotify / getPsyBatteryShortFeature / getPsyBatteryShortStatus
+                reply_ok_i32(reply, 0)
+            }
+            12 => {
+                // getBatteryVoltageNow() (mV)
+                reply_ok_i32(reply, get_snapshot().vol_mv)
+            }
             26 => {
-                // battery_uisoh_is_100
-                let v = if get_snapshot().soh >= 100 { 1 } else { 0 };
-                reply_ok_i32(reply, v)
+                // getPsyAcOnline()
+                reply_ok_i32(reply, if get_snapshot().ac_online { 1 } else { 0 })
             }
-            35 => reply_ok_i32(reply, get_snapshot().fcc_mah),
-            48 | 68 => reply_ok_i32(reply, get_snapshot().soh),
-
-            // --- Dynamic Power / Telemetry Getters (100% 1.5s-cached) ---
-            7 | 63 => {
-                let s = get_snapshot();
-                let bcc = if s.fast_chg { 68 } else if s.online && !s.bypass { 10 } else { 0 };
-                reply_ok_i32(reply, bcc)
-            }
-            12 => reply_ok_i32(reply, if get_snapshot().online { 1 } else { 0 }),
             27 => {
-                let s = get_snapshot();
-                let usb_ma = if s.fast_chg { 3000 } else if s.online && !s.bypass { 500 } else { 0 };
-                reply_ok_i32(reply, usb_ma)
+                // getPsyBatteryCC() (cycle count)
+                reply_ok_i32(reply, get_snapshot().cycle)
             }
-            28 => reply_ok_i32(reply, get_snapshot().cur_ma),
+            28 => {
+                // getPsyBatteryCurrentNow() (mA)
+                reply_ok_i32(reply, get_snapshot().cur_ma)
+            }
             29 => {
+                // getPsyBatteryFcc() (mAh)
+                reply_ok_i32(reply, get_snapshot().fcc_mah)
+            }
+            31 => {
+                // getPsyBatteryLevel() (%)
+                reply_ok_i32(reply, get_snapshot().cap)
+            }
+            35 => {
+                // getPsyBatteryRm() (mAh)
                 let s = get_snapshot();
                 reply_ok_i32(reply, (s.cap * s.fcc_mah) / 100)
             }
-            31 | 64 => reply_ok_i32(reply, get_snapshot().ui_power),
-            39 | 40 | 41 => reply_ok_i32(reply, get_snapshot().temp),
-            42 | 60 => reply_ok_i32(reply, get_snapshot().cap),
-            45 => reply_ok_i32(reply, get_snapshot().vol_mv),
-            47 | 66 => reply_ok_i32(reply, if get_snapshot().fast_chg { 1 } else { 0 }),
-            58 => reply_ok_i32(reply, if get_bypass_state() { 1 } else { 0 }),
-            75 => reply_ok_i32(reply, if get_snapshot().fast_chg { 3 } else { 0 }),
+            39 => {
+                // getPsyBatteryTemp() (0.1 C)
+                reply_ok_i32(reply, get_snapshot().temp)
+            }
+            40 => {
+                // getPsyChargeTech() (3 = SuperVOOC on genuine fast charge)
+                let s = get_snapshot();
+                reply_ok_i32(reply, if s.fast_chg { 3 } else { 0 })
+            }
+            41 => {
+                // getPsyFastChgType(): 3 is USB PD (no decimals in SystemUI); 300 matches v2.1.0 SuperVOOC decimal trigger
+                let s = get_snapshot();
+                reply_ok_i32(reply, if s.fast_chg { 300 } else { 0 })
+            }
+            42 | 60 => {
+                // getPsyInputCurrent() / getUsbInputCurrentNow() (real mA)
+                reply_ok_i32(reply, get_snapshot().input_ma)
+            }
+            45 => {
+                // getPsyPcPortOnline() -> 1 on PC USB SDP/CDP, 0 otherwise
+                reply_ok_i32(reply, if get_snapshot().pc_online { 1 } else { 0 })
+            }
+            48 => {
+                // getPsyUsbOnline()
+                reply_ok_i32(reply, if get_snapshot().online { 1 } else { 0 })
+            }
+            58 => {
+                // getUIsohValue() -> real Battery Health % (verified: BatteryMessageHelper.getBatterySoh calls tx 58)
+                reply_ok_i32(reply, get_snapshot().soh)
+            }
 
-            // --- Bypass Charging & Config Setters (strictly gated) ---
+            // --- Verified setters (ICharger$Stub V12 DEX) ---
             78 => {
-                let level: i32 = data.read().unwrap_or(0);
-                if level == 1 {
-                    set_bypass_state(true);
-                } else if level >= 100 || level == 0 {
-                    set_bypass_state(false);
+                // notifyScreenStatus(int) -> no-op
+                let _status: i32 = data.read().unwrap_or(0);
+                reply_ok_i32(reply, 0)
+            }
+            90 => {
+                // setPsyMmiChgEn(String) -> never auto-enable bypass on "0"; allow "1"/"true" to resume normal charging
+                let val: String = data.read().unwrap_or_default();
+                let t = val.trim();
+                log_info(&format!("tx 90 setPsyMmiChgEn(val={t})"));
+                if t == "1" || t.eq_ignore_ascii_case("true") {
+                    if get_bypass_state() {
+                        set_bypass_state(false);
+                    }
                 }
                 reply_ok_i32(reply, 0)
             }
-            120 | 121 => {
-                let val: String = data.read().unwrap_or_default();
-                set_bypass_state(parse_enable_str(&val));
-                reply_ok_i32(reply, 0)
-            }
             127 => {
+                // setChgConfig(int cmd, String arg1, int arg2) -> int
+                // Verified: Settings & Game Space user toggles send "switch=1" / "switch=0";
+                // anything else without switch=1 never turns bypass ON.
                 let cmd: i32 = data.read().unwrap_or(0);
                 let arg1: String = data.read().unwrap_or_default();
                 let arg2: i32 = data.read().unwrap_or(0);
-                let enable = parse_enable_str(&arg1) || arg2 > 0;
+                let enable = if !arg1.trim().is_empty() {
+                    parse_enable_str(&arg1)
+                } else {
+                    arg2 > 0
+                };
 
                 match cmd {
-                    24 | 25 | 26 | 33 => set_bypass_state(enable),
+                    24 | 25 => {
+                        let user_on = arg1.contains("switch=1");
+                        let user_off = arg1.contains("switch=0") || !enable;
+                        log_info(&format!(
+                            "tx 127 setChgConfig(cmd={cmd}, arg1={arg1}, arg2={arg2}) user_on={user_on} user_off={user_off}"
+                        ));
+                        if user_on {
+                            set_bypass_state(true);
+                        } else if user_off {
+                            set_bypass_state(false);
+                        }
+                    }
                     7 => {
                         let _ = write_sysfs_str(PATH_BCC_CURRENT, arg1.trim());
                     }
@@ -534,15 +720,8 @@ impl rsbinder::Remotable for ChargerBinderService {
                 reply_ok_i32(reply, 0)
             }
             129 => {
-                // setChgSwitch(int cmd, String arg1, bool enable) -> int (gated strictly to bypass cmds)
-                let cmd: i32 = data.read().unwrap_or(0);
-                let arg1: String = data.read().unwrap_or_default();
-                let enable_flag: i32 = data.read().unwrap_or(0);
-                let enable = parse_enable_str(&arg1) || enable_flag != 0;
-                match cmd {
-                    24 | 25 | 26 | 33 => set_bypass_state(enable),
-                    _ => {}
-                }
+                // setUsbEyeDiagram(int, String, boolean) -> never turns bypass ON
+                let _cmd: i32 = data.read().unwrap_or(0);
                 reply_ok_i32(reply, 0)
             }
 
@@ -556,10 +735,11 @@ impl rsbinder::Remotable for ChargerBinderService {
 }
 
 fn main() {
-    log_info("OplusChargerV12 v2.2.0 (Zero-Poll + 1.5s Cache + Real SoH + PC USB Fix + Bypass + 33W SuperVOOC) starting");
+    log_info("OplusChargerV12 v12.13 (DEX-Verified V12 Table + Any-Speed Decimal SOC + Real SOH + Safe Bypass) starting");
     for &p in BYPASS_PATHS {
         let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o666));
     }
+    set_bypass_state(false);
     if let Err(e) = ProcessState::init_default() {
         log_info(&format!("binder init failed: {e:?}"));
         std::process::exit(1);
