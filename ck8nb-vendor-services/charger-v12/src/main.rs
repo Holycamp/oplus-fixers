@@ -565,10 +565,11 @@ impl rsbinder::Remotable for ChargerBinderService {
                     return reply_ok_str(reply, &build_json_update());
                 }
                 let show_decimal = s.online && !s.bypass;
+                let dec_watts = s.live_watts.max(68).to_string();
                 match cmd {
                     0 => reply_ok_str(reply, if show_decimal { "3" } else { "0" }),
                     1 | 2 | 3 | 4 => reply_ok_str(reply, if show_decimal { "68" } else { "0" }), // force decimal SOC at any speed
-                    20 => reply_ok_str(reply, if show_decimal { &s.live_watts.max(68).to_string() } else { "0" }),
+                    20 => reply_ok_str(reply, if show_decimal { &dec_watts } else { "0" }),
                     6 | 40 => reply_ok_str(reply, "1"),
                     31 => reply_ok_str(reply, "0"), // 0 -> OplusBatteryService uses Update JSON cleanly (no unknown error)
                     21 => reply_ok_str(reply, "0"), // cmd 21 verified: ChargeHelper.isSiliconBattery() -> false
