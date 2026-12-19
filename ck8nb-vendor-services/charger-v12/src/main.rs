@@ -1,16 +1,21 @@
 //! Zero-Poll, 1.5s-Cached Rust AIDL HAL for ColorOS 17 `vendor.oplus.hardware.charger.ICharger/default` (V12)
 //! Target Devices: Tecno Camon 20s Pro 5G (CK8nB / MT6891) & Camon 20 Pro 5G (CK8n / MT6893) — 33W PE5.0/SuperVOOC
 //!
-//! v12.4 Fixes & Upgrades (rebuilt on verified d52fcf0 ICharger V12 transaction map):
-//! - Restores real Transsion fuel-gauge nodes (`tran-auto-test/bat_cycle`, `qmax`, `ta_power`) and exact
-//!   `getUIsohValue()` (tx 58 -> `s.soh`), `getPsyBatteryCC()` (tx 27 -> `s.cycle`), `getPsyBatteryFcc()` (tx 29 -> `s.fcc_mah`),
-//!   `getUisohDebugParameterInfo()` (tx 59 -> `build_soh_mesg()`), and `getBattAuthenticate()` (tx 5/30 -> 1).
-//! - Fixes short-circuit fault getters (`9 | 32 | 36 | 37` -> 0) and removes hardcoded fast-charge on unplugged state.
-//! - Routes 100% of getters through the 1.5s `ChgSnapshot` cache (0 background threads, 0 uncached sysfs hits).
-//! - Stable 33W SuperVOOC detection (`vbus_mv >= 6500 || pe_ind > 0 || fast_ind > 0 || ta_power >= 15 || cur_ma >= 2200`,
-//!   never falsely triggering on 5V PC USB SDP).
-//! - Restores Bypass Charging (`tx 90`, `tx 127` cmds `24|25|26|33|5`, `tx 129` cmds `24|25|26|33`) with
-//!   `online && cap >= 10` safety guard + clean boot reset, while keeping `tx 120|121` off-only.
+//! v12.11 (100% Verified from vendor.oplus.hardware.charger-V12-java.jar & oplus-services.jar):
+//! - Exact ICharger$Stub V12 transaction table verified directly from classes.dex:
+//!   tx 5=getBattAuthenticate, tx 6=getBattPPSChgIng, tx 7=getBattPPSChgPower, tx 9=getBattShortIcOtpStatus,
+//!   tx 11=getBattVoocChgIng, tx 12=getBatteryVoltageNow, tx 24=getFastCharge, tx 26=getPsyAcOnline,
+//!   tx 27=getPsyBatteryCC, tx 28=getPsyBatteryCurrentNow, tx 29=getPsyBatteryFcc, tx 30=getPsyBatteryHmac,
+//!   tx 31=getPsyBatteryLevel, tx 32=getPsyBatteryNotify, tx 35=getPsyBatteryRm, tx 36=getPsyBatteryShortFeature,
+//!   tx 37=getPsyBatteryShortStatus, tx 38=getPsyBatteryStatus, tx 39=getPsyBatteryTemp, tx 40=getPsyChargeTech,
+//!   tx 41=getPsyFastChgType, tx 42=getPsyInputCurrent, tx 45=getPsyPcPortOnline, tx 48=getPsyUsbOnline,
+//!   tx 58=getUIsohValue, tx 59=getUisohDebugParameterInfo, tx 60=getUsbInputCurrentNow, tx 79/126=queryChargeInfo,
+//!   tx 125=getPsyBatterySN, tx 127=setChgConfig, tx 128=getChgConfig.
+//! - Real live wattage (VBUS*IBUS if present, else real live charging Vbat*Ibat; never counts drain as charge).
+//! - Real PC USB detection using actual kernel nodes (`charger/type`, `charger/usb_type`, `tran-auto-test/chg_type`,
+//!   plus `usb/type`, `usb/usb_type`); never trusts `fast_chg_indicator` (which reads 1 on PC USB).
+//! - SuperVOOC triggers only on genuine fast charging (`!is_pc_sdp && (ta_w >= 20 || vbus_mv >= 6500 || live_watts >= 15)`).
+//! - Safe toggle-only Bypass Charging (never auto-clears in getter; `switch=1` ON / `switch=0` OFF + `arg2` fix).
 
 use rsbinder::{
     hub, Binder, Interface, Parcel, ProcessState, Result as BinderResult, Stability, StatusCode,
@@ -35,6 +40,7 @@ const TX_INTERFACE: TransactionCode = 0x5f4e_5446; // INTERFACE_TRANSACTION ('_N
 const LAST_USER_TX: TransactionCode = 0x00ff_fff0;
 
 const CACHE_TTL: Duration = Duration::from_millis(1500);
+const DESIGN_MAH: i32 = 5000;
 
 const PATH_BAT_CAPACITY: &str = "/sys/class/power_supply/battery/capacity";
 const PATH_BAT_VOLTAGE: &str = "/sys/class/power_supply/battery/voltage_now";
@@ -43,10 +49,31 @@ const PATH_BAT_CURRENT: &str = "/sys/class/power_supply/battery/current_now";
 const PATH_BAT_STATUS: &str = "/sys/class/power_supply/battery/status";
 
 const ONLINE_PATHS: &[&str] = &[
+    "/sys/class/power_supply/charger/online",
     "/sys/class/power_supply/mtk-master-charger/online",
     "/sys/class/power_supply/usb/online",
     "/sys/class/power_supply/ac/online",
     "/sys/class/power_supply/primary_chg/online",
+];
+
+const VBUS_PATHS: &[&str] = &[
+    "/sys/class/power_supply/mtk-master-charger/voltage_now",
+    "/sys/class/power_supply/usb/voltage_now",
+    "/sys/class/power_supply/charger/voltage_now",
+];
+
+const IBUS_PATHS: &[&str] = &[
+    "/sys/class/power_supply/mtk-master-charger/current_now",
+    "/sys/class/power_supply/usb/current_now",
+    "/sys/class/power_supply/charger/current_now",
+];
+
+const USB_TYPE_PATHS: &[&str] = &[
+    "/sys/class/power_supply/charger/type",
+    "/sys/class/power_supply/charger/usb_type",
+    "/sys/class/power_supply/tran-auto-test/chg_type",
+    "/sys/class/power_supply/usb/type",
+    "/sys/class/power_supply/usb/usb_type",
 ];
 
 const BYPASS_PATHS: &[&str] = &[
@@ -58,16 +85,13 @@ const BYPASS_PATHS: &[&str] = &[
 
 const PATH_MMI_CHG_ENABLE: &str = "/sys/devices/platform/charger/mmi_charging_enable";
 const PATH_BCC_CURRENT: &str = "/sys/devices/platform/charger/bcc_current";
-
-const PATH_USB_TYPE: &str = "/sys/class/power_supply/usb/type";
-const PATH_VBUS_VOLTAGE: &str = "/sys/class/power_supply/mtk-master-charger/voltage_now";
-const PATH_FAST_CHG_IND: &str = "/sys/devices/platform/charger/fast_chg_indicator";
-const PATH_PUMP_EXPRESS: &str = "/sys/devices/platform/charger/Pump_Express";
+const PATH_INPUT_LIMIT: &str = "/sys/class/power_supply/charger/input_current_limit";
+const PATH_ADAPTER_CAP: &str = "/sys/devices/platform/charger/adapter_capacity";
+const PATH_TA_POWER: &str = "/sys/class/power_supply/tran-auto-test/ta_power";
 const PATH_CYCLE_COUNT: &str = "/sys/class/power_supply/battery/cycle_count";
 const PATH_CHARGE_FULL: &str = "/sys/class/power_supply/battery/charge_full";
 const PATH_TRAN_CYCLE: &str = "/sys/class/power_supply/tran-auto-test/bat_cycle";
 const PATH_TRAN_QMAX: &str = "/sys/class/power_supply/tran-auto-test/qmax";
-const PATH_TRAN_TA_POWER: &str = "/sys/class/power_supply/tran-auto-test/ta_power";
 
 static BYPASS_ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -77,13 +101,16 @@ struct ChgSnapshot {
     vol_mv: i32,
     temp: i32,
     cur_ma: i32,
+    input_ma: i32,
     online: bool,
+    ac_online: bool,
+    pc_online: bool,
     fast_chg: bool,
     bypass: bool,
     cycle: i32,
     fcc_mah: i32,
     soh: i32,
-    ta_power: i32,
+    live_watts: i32,
     status_str: &'static str,
 }
 
@@ -120,6 +147,53 @@ fn write_sysfs_str(path: &str, val: &str) -> bool {
     } else {
         false
     }
+}
+
+fn read_vbus_mv() -> i32 {
+    for &p in VBUS_PATHS {
+        let mut v = read_sysfs_i32(p, 0);
+        if v > 100_000 {
+            v /= 1000;
+        }
+        if v >= 3000 {
+            return v;
+        }
+    }
+    0
+}
+
+fn read_ibus_ma() -> i32 {
+    for &p in IBUS_PATHS {
+        let mut c = read_sysfs_i32(p, 0).abs();
+        if c > 20_000 {
+            c /= 1000;
+        }
+        if c > 0 {
+            return c;
+        }
+    }
+    0
+}
+
+fn detect_pc_usb() -> bool {
+    for &p in USB_TYPE_PATHS {
+        if let Ok(raw) = fs::read_to_string(p) {
+            let t = raw.trim().to_ascii_uppercase();
+            if t == "USB"
+                || t == "USB_SDP"
+                || t == "SDP"
+                || t == "USB_CDP"
+                || t == "CDP"
+                || t.contains("[SDP]")
+                || t.contains("[CDP]")
+                || t.contains("STANDARD_HOST")
+                || t.contains("CHARGING_HOST")
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn read_bypass_raw() -> bool {
@@ -181,38 +255,73 @@ fn read_snapshot_fresh() -> ChgSnapshot {
         vol_mv = 4000;
     }
     let temp = read_sysfs_i32(PATH_BAT_TEMP, 300);
+
     let mut cur_ma = read_sysfs_i32(PATH_BAT_CURRENT, 0).abs();
     if cur_ma > 20_000 {
         cur_ma /= 1000;
     }
 
+    // Never auto-clear bypass inside getter (kernel may report online=0 while bypass is active).
     let bypass = read_bypass_raw();
     let online = bypass || is_online_now();
     let status_str = read_bat_status_static(online);
 
-    let raw_ta_power = read_sysfs_i32(PATH_TRAN_TA_POWER, 0);
-    let mut fast_chg = false;
-    if online {
-        let pe_ind = read_sysfs_i32(PATH_PUMP_EXPRESS, 0);
-        let fast_ind = read_sysfs_i32(PATH_FAST_CHG_IND, 0);
-        let mut vbus_mv = read_sysfs_i32(PATH_VBUS_VOLTAGE, 0);
-        if vbus_mv > 100_000 {
-            vbus_mv /= 1000;
-        }
-        let usb_type = fs::read_to_string(PATH_USB_TYPE)
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_uppercase();
-        let is_pc_sdp = usb_type == "USB" || usb_type == "USB_SDP" || usb_type == "SDP";
+    let vbus_mv = if online { read_vbus_mv() } else { 0 };
+    let ibus_ma = if online { read_ibus_ma() } else { 0 };
+    // Only count battery current as charging power when battery is actually Charging/Full (never drain).
+    let bat_chg_ma = if online && !bypass && (status_str == "Charging" || status_str == "Full") {
+        cur_ma
+    } else {
+        0
+    };
 
-        // Trigger SuperVOOC on genuine high-voltage / PE / high-wattage / high-current fast charging.
-        // Never falsely trigger on 5V PC USB SDP unless VBUS or TA power actually negotiated >= 6.5V / 15W.
-        if vbus_mv >= 6500
-            || raw_ta_power >= 15
-            || (!is_pc_sdp && (pe_ind > 0 || fast_ind > 0 || cur_ma >= 2200))
-        {
-            fast_chg = true;
+    // Real live wattage: prefer true VBUS * IBUS; fall back to real live charging Vbat * Ibat.
+    let live_watts = if !online || bypass {
+        0
+    } else if vbus_mv >= 3000 && ibus_ma >= 50 {
+        (((vbus_mv as i64 * ibus_ma as i64) + 500_000) / 1_000_000) as i32
+    } else if bat_chg_ma > 0 {
+        (((vol_mv as i64 * bat_chg_ma as i64) + 500_000) / 1_000_000) as i32
+    } else {
+        0
+    }
+    .clamp(0, 100);
+
+    let ta_w = if online && !bypass {
+        read_sysfs_i32(PATH_TA_POWER, 0)
+            .max(read_sysfs_i32(PATH_ADAPTER_CAP, 0))
+            .clamp(0, 100)
+    } else {
+        0
+    };
+
+    let is_pc_sdp = online && detect_pc_usb();
+    // SuperVOOC only on genuine fast charging (never on PC USB SDP/CDP, never trusting fast_chg_indicator).
+    let fast_chg = online
+        && !bypass
+        && !is_pc_sdp
+        && (ta_w >= 20 || vbus_mv >= 6500 || live_watts >= 15);
+
+    let ac_online = online && !is_pc_sdp;
+    let pc_online = online && is_pc_sdp;
+
+    let mut input_ma = if !online {
+        0
+    } else if ibus_ma > 0 {
+        ibus_ma
+    } else {
+        let mut lim = read_sysfs_i32(PATH_INPUT_LIMIT, 0);
+        if lim > 100_000 {
+            lim /= 1000;
         }
+        if lim > 0 {
+            lim
+        } else {
+            bat_chg_ma
+        }
+    };
+    if !online {
+        input_ma = 0;
     }
 
     let mut cycle = read_sysfs_i32(PATH_TRAN_CYCLE, -1);
@@ -222,42 +331,32 @@ fn read_snapshot_fresh() -> ChgSnapshot {
 
     let mut fcc_mah = read_sysfs_i32(PATH_TRAN_QMAX, -1);
     if !(2000..=10000).contains(&fcc_mah) {
-        fcc_mah = read_sysfs_i32(PATH_CHARGE_FULL, 5000);
+        fcc_mah = read_sysfs_i32(PATH_CHARGE_FULL, DESIGN_MAH);
         if fcc_mah > 100_000 {
             fcc_mah /= 1000;
         }
     }
     if !(2000..=10000).contains(&fcc_mah) {
-        fcc_mah = 5000;
+        fcc_mah = DESIGN_MAH;
     }
 
-    let soh = ((fcc_mah * 100 + 2500) / 5000).clamp(1, 100);
-    let ta_power = if online && fast_chg {
-        if raw_ta_power > 0 {
-            raw_ta_power.clamp(15, 100)
-        } else {
-            33
-        }
-    } else if online && raw_ta_power > 0 {
-        raw_ta_power.clamp(5, 100)
-    } else if online {
-        5
-    } else {
-        0
-    };
+    let soh = ((fcc_mah * 100 + DESIGN_MAH / 2) / DESIGN_MAH).clamp(1, 100);
 
     ChgSnapshot {
         cap,
         vol_mv,
         temp,
         cur_ma,
+        input_ma,
         online,
+        ac_online,
+        pc_online,
         fast_chg,
         bypass,
         cycle,
         fcc_mah,
         soh,
-        ta_power,
+        live_watts,
         status_str,
     }
 }
@@ -288,11 +387,7 @@ fn set_bypass_state(enable: bool) {
     let mut final_enable = enable;
     if final_enable {
         let cap = read_sysfs_i32(PATH_BAT_CAPACITY, 50);
-        let online = is_online_now();
-        if !online {
-            log_info("blocked bypass ON while charger is unplugged");
-            final_enable = false;
-        } else if cap < 10 {
+        if cap < 10 {
             log_info(&format!("blocked bypass ON at low battery ({cap}%)"));
             final_enable = false;
         }
@@ -344,7 +439,7 @@ fn build_json_update() -> String {
     let rm = (s.cap * s.fcc_mah) / 100;
     let bypass = if s.bypass { 1 } else { 0 };
     let icon = if s.fast_chg { 3 } else { 0 };
-    let power = s.ta_power;
+    let power = s.live_watts;
     let fast = if s.fast_chg { 1 } else { 0 };
 
     format!(
@@ -370,9 +465,9 @@ fn build_exchange_mesg() -> String {
     let fast_type = if s.fast_chg { 3 } else { 0 };
     let vooc_ing = if s.fast_chg { 1 } else { 0 };
     let pps_ing = if s.fast_chg { 1 } else { 0 };
-    let pps_pwr = s.ta_power;
-    let usb_in = if s.fast_chg { 3000 } else if s.online { 500 } else { 0 };
-    let ac_on = if s.fast_chg { 1 } else { 0 };
+    let pps_pwr = s.live_watts;
+    let usb_in = s.input_ma;
+    let ac_on = if s.ac_online { 1 } else { 0 };
     let uisoh_is_100 = if s.soh >= 100 { 1 } else { 0 };
 
     format!(
@@ -424,13 +519,13 @@ impl rsbinder::Remotable for ChargerBinderService {
         let method_id = (code - FIRST_CALL_TRANSACTION) + 1;
 
         match method_id {
-            // --- Verified String-returning transactions (ICharger V12 AIDL) ---
+            // --- Verified String-returning transactions (ICharger$Stub V12 DEX) ---
             8 | 13 | 15 | 17 | 23 | 50 | 51 | 52 | 53 | 56 | 67 | 73
             | 109 | 110 | 113 | 114 | 131 | 132 | 133 | 134 => {
                 reply_ok_str(reply, "")
             }
             38 => {
-                // getPsyBatteryStatus() -> String ("Charging" / "Discharging" / "Full")
+                // getPsyBatteryStatus() -> String
                 reply_ok_str(reply, get_snapshot().status_str)
             }
             55 => reply_ok_str(reply, "0"),
@@ -462,30 +557,26 @@ impl rsbinder::Remotable for ChargerBinderService {
                 if arg1.contains("Update") || cmd == 30 {
                     return reply_ok_str(reply, &build_json_update());
                 }
-                let out = match cmd {
-                    0 => if s.online { "1" } else { "0" },
-                    1 | 2 | 3 | 4 => if s.fast_chg { "68" } else if s.online { "10" } else { "0" },
-                    5 => if s.fast_chg { "34" } else if s.online { "5" } else { "0" },
-                    6 | 40 => "1",
-                    31 => "0", // 0 = chargerInfoUpdateSupported (calls getDataFromHalByUpdate)
-                    14 => "0,0,0",
-                    20 => return reply_ok_str(reply, &s.ta_power.to_string()),
-                    21 => return reply_ok_str(reply, &build_soh_mesg()),
-                    24 | 25 | 26 | 33 => if s.bypass { "1" } else { "0" },
-                    _ => "0",
-                };
-                reply_ok_str(reply, out)
+                match cmd {
+                    0 => reply_ok_str(reply, if s.fast_chg { "3" } else if s.online { "1" } else { "0" }),
+                    4 | 20 => reply_ok_str(reply, &s.live_watts.to_string()), // cmd 4 verified: isMatchWattage()
+                    6 | 40 => reply_ok_str(reply, "1"),
+                    21 => reply_ok_str(reply, "0"), // cmd 21 verified: ChargeHelper.isSiliconBattery() -> false
+                    31 => reply_ok_str(reply, "0"), // cmd 31 verified: chargerInfoUpdateSupported (0 -> uses Update JSON)
+                    14 => reply_ok_str(reply, "0,0,0"),
+                    24 | 25 | 26 | 33 => reply_ok_str(reply, if s.bypass { "1" } else { "0" }),
+                    _ => reply_ok_str(reply, "0"),
+                }
             }
             130 => {
-                // getChgSwitch(int cmd) -> String
+                // getUsbCurrentEyeDiagram(int) -> String
                 let _cmd: i32 = data.read().unwrap_or(0);
-                let s = if get_bypass_state() { "1" } else { "0" };
-                reply_ok_str(reply, s)
+                reply_ok_str(reply, if get_bypass_state() { "1" } else { "0" })
             }
 
-            // --- Verified int-returning getters (ICharger V12 AIDL) ---
+            // --- Verified int-returning getters (ICharger$Stub V12 DEX) ---
             5 | 30 => {
-                // getBattAuthenticate() / getPsyBatteryHmac() -> always 1
+                // getBattAuthenticate() / getPsyBatteryHmac() -> 1
                 reply_ok_i32(reply, 1)
             }
             6 | 11 | 24 => {
@@ -494,8 +585,8 @@ impl rsbinder::Remotable for ChargerBinderService {
                 reply_ok_i32(reply, if s.online && s.fast_chg { 1 } else { 0 })
             }
             7 => {
-                // getBattPPSChgPower()
-                reply_ok_i32(reply, get_snapshot().ta_power)
+                // getBattPPSChgPower() -> real live watts
+                reply_ok_i32(reply, get_snapshot().live_watts)
             }
             9 | 32 | 36 | 37 => {
                 // getBattShortIcOtpStatus / getPsyBatteryNotify / getPsyBatteryShortFeature / getPsyBatteryShortStatus
@@ -505,9 +596,9 @@ impl rsbinder::Remotable for ChargerBinderService {
                 // getBatteryVoltageNow() (mV)
                 reply_ok_i32(reply, get_snapshot().vol_mv)
             }
-            26 | 48 => {
-                // getPsyAcOnline() / getPsyUsbOnline()
-                reply_ok_i32(reply, if get_snapshot().online { 1 } else { 0 })
+            26 => {
+                // getPsyAcOnline()
+                reply_ok_i32(reply, if get_snapshot().ac_online { 1 } else { 0 })
             }
             27 => {
                 // getPsyBatteryCC() (cycle count)
@@ -540,25 +631,30 @@ impl rsbinder::Remotable for ChargerBinderService {
                 reply_ok_i32(reply, if s.online && s.fast_chg { 3 } else { 0 })
             }
             42 | 60 => {
-                // getPsyInputCurrent() / getUsbInputCurrentNow() (mA)
-                let s = get_snapshot();
-                let ma = if s.fast_chg { 3000 } else if s.online { 500 } else { 0 };
-                reply_ok_i32(reply, ma)
+                // getPsyInputCurrent() / getUsbInputCurrentNow() (real mA)
+                reply_ok_i32(reply, get_snapshot().input_ma)
+            }
+            45 => {
+                // getPsyPcPortOnline() -> 1 on PC USB SDP/CDP, 0 otherwise
+                reply_ok_i32(reply, if get_snapshot().pc_online { 1 } else { 0 })
+            }
+            48 => {
+                // getPsyUsbOnline()
+                reply_ok_i32(reply, if get_snapshot().online { 1 } else { 0 })
             }
             58 => {
-                // getUIsohValue() -> real Battery Health % from tran-auto-test/qmax
+                // getUIsohValue() -> real Battery Health % (verified: BatteryMessageHelper.getBatterySoh calls tx 58)
                 reply_ok_i32(reply, get_snapshot().soh)
             }
 
-            // --- Verified setters (ICharger V12 AIDL) ---
+            // --- Verified setters (ICharger$Stub V12 DEX) ---
             78 => {
-                // notifyScreenStatus(int status) -> no-op
+                // notifyScreenStatus(int) -> no-op
                 let _status: i32 = data.read().unwrap_or(0);
                 reply_ok_i32(reply, 0)
             }
             90 => {
-                // setPsyMmiChgEn(String val) -> never auto-enable bypass on "0" (ColorOS boot/thermal calls it);
-                // only allow "1"/"true" to resume normal charging if bypass was active.
+                // setPsyMmiChgEn(String) -> never auto-enable bypass on "0"; allow "1"/"true" to resume normal charging
                 let val: String = data.read().unwrap_or_default();
                 let t = val.trim();
                 log_info(&format!("tx 90 setPsyMmiChgEn(val={t})"));
@@ -569,24 +665,10 @@ impl rsbinder::Remotable for ChargerBinderService {
                 }
                 reply_ok_i32(reply, 0)
             }
-            120 | 121 => {
-                // ColorOS 17 boot/plug-in calls on 120/121 can spuriously request bypass; only allow OFF here
-                let val: String = data.read().unwrap_or_default();
-                if !parse_enable_str(&val) {
-                    if get_bypass_state() {
-                        set_bypass_state(false);
-                    }
-                } else {
-                    log_info(&format!("tx {method_id} ignored spurious bypass ON (val={val})"));
-                }
-                reply_ok_i32(reply, 0)
-            }
             127 => {
                 // setChgConfig(int cmd, String arg1, int arg2) -> int
-                // Copied from verified working commit 8c45548:
-                // Settings & Game Space user toggles send "switch=1" / "switch=0";
-                // anything else without switch=1 is automatic and never turns bypass ON.
-                // Also fixed arg2 (string len) so plain "0" / "0,0" still turns bypass OFF.
+                // Verified: Settings & Game Space user toggles send "switch=1" / "switch=0";
+                // anything else without switch=1 never turns bypass ON.
                 let cmd: i32 = data.read().unwrap_or(0);
                 let arg1: String = data.read().unwrap_or_default();
                 let arg2: i32 = data.read().unwrap_or(0);
@@ -617,24 +699,8 @@ impl rsbinder::Remotable for ChargerBinderService {
                 reply_ok_i32(reply, 0)
             }
             129 => {
-                // setChgSwitch(int cmd, String arg1, bool enable) -> int
-                // Copied from verified working commit 8c45548: never turns bypass ON, allows OFF.
-                let cmd: i32 = data.read().unwrap_or(0);
-                let arg1: String = data.read().unwrap_or_default();
-                let enable_flag: i32 = data.read().unwrap_or(0);
-                let enable = if !arg1.trim().is_empty() {
-                    parse_enable_str(&arg1)
-                } else {
-                    enable_flag != 0
-                };
-                if matches!(cmd, 24 | 25) {
-                    log_info(&format!(
-                        "tx 129 setChgSwitch(cmd={cmd}, arg1={arg1}, flag={enable_flag}) on ignored (enable={enable})"
-                    ));
-                    if arg1.contains("switch=0") || !enable {
-                        set_bypass_state(false);
-                    }
-                }
+                // setUsbEyeDiagram(int, String, boolean) -> never turns bypass ON
+                let _cmd: i32 = data.read().unwrap_or(0);
                 reply_ok_i32(reply, 0)
             }
 
@@ -648,7 +714,7 @@ impl rsbinder::Remotable for ChargerBinderService {
 }
 
 fn main() {
-    log_info("OplusChargerV12 v12.7 (Zero-Poll + 1.5s Cache + Real SOH + Bypass + 33W SuperVOOC) starting");
+    log_info("OplusChargerV12 v12.11 (DEX-Verified V12 Table + Real Live Watts + Safe Bypass) starting");
     for &p in BYPASS_PATHS {
         let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o666));
     }
