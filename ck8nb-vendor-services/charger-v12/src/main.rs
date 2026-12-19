@@ -275,18 +275,6 @@ fn read_snapshot_fresh() -> ChgSnapshot {
         0
     };
 
-    // Real live wattage: prefer true VBUS * IBUS; fall back to real live charging Vbat * Ibat.
-    let live_watts = if !online || bypass {
-        0
-    } else if vbus_mv >= 3000 && ibus_ma >= 50 {
-        (((vbus_mv as i64 * ibus_ma as i64) + 500_000) / 1_000_000) as i32
-    } else if bat_chg_ma > 0 {
-        (((vol_mv as i64 * bat_chg_ma as i64) + 500_000) / 1_000_000) as i32
-    } else {
-        0
-    }
-    .clamp(0, 100);
-
     let ta_w = if online && !bypass {
         read_sysfs_i32(PATH_TA_POWER, 0)
             .max(read_sysfs_i32(PATH_ADAPTER_CAP, 0))
@@ -294,6 +282,21 @@ fn read_snapshot_fresh() -> ChgSnapshot {
     } else {
         0
     };
+
+    // Prefer kernel tran-auto-test/ta_power (33W on wall charger, 2W on PC) so ColorOS decimal SOC (27.42%)
+    // and SuperVOOC badge work cleanly; fall back to live V*A only if ta_power is unavailable.
+    let live_watts = if !online || bypass {
+        0
+    } else if ta_w > 0 {
+        ta_w
+    } else if vbus_mv >= 3000 && ibus_ma >= 50 {
+        (((vbus_mv as i64 * ibus_ma as i64) + 500_000) / 1_000_000) as i32
+    } else if bat_chg_ma > 0 {
+        (((vol_mv as i64 * bat_chg_ma as i64) + 500_000) / 1_000_000) as i32
+    } else {
+        5
+    }
+    .clamp(0, 100);
 
     let is_pc_sdp = online && detect_pc_usb();
     // SuperVOOC only on genuine fast charging (never on PC USB SDP/CDP, never trusting fast_chg_indicator).
@@ -714,7 +717,7 @@ impl rsbinder::Remotable for ChargerBinderService {
 }
 
 fn main() {
-    log_info("OplusChargerV12 v12.11 (DEX-Verified V12 Table + Real Live Watts + Safe Bypass) starting");
+    log_info("OplusChargerV12 v12.12 (DEX-Verified V12 Table + ta_power 33W/2W + Decimal SOC + Safe Bypass) starting");
     for &p in BYPASS_PATHS {
         let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o666));
     }
