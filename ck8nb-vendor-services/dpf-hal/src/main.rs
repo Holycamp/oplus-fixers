@@ -415,6 +415,13 @@ fn handle_fod_down() {
     } else if WAKE_PENDING.load(Ordering::SeqCst) {
         boost_cpu_for_fod();
         DOWN.store(true, Ordering::SeqCst);
+    } else if now_ms().saturating_sub(LAST_WAKE_MS.load(Ordering::SeqCst)) < 450 {
+        // FocalTech re-reports fod finger down ~2ms after GESTURE->ACTIVE mode switch
+        // before Keyguard draws OnScreenFingerprintIcon (FOD_SHOWN still false on no-icon SOFOD).
+        boost_cpu_for_fod();
+        SOFOD_WAKE_ACTIVE.store(true, Ordering::SeqCst);
+        DOWN.store(true, Ordering::SeqCst);
+        trigger_hbm_now();
     } else if armed() {
         // Screen ON: ONLY fires when OnScreenFingerprintIcon is actually visible
         // (Lockscreen, BiometricPrompt, or Settings Enrollment — NEVER Home Screen/apps)
@@ -506,7 +513,20 @@ fn evdev_fod_watch() {
                                     if ev.value == 1 {
                                         handle_fod_down();
                                     } else if ev.value == 0 {
-                                        handle_fod_up();
+                                        let since_wake = now_ms().saturating_sub(LAST_WAKE_MS.load(Ordering::SeqCst));
+                                        if SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst) && since_wake < 250 {
+                                            // FocalTech GESTURE->ACTIVE reset emits KEY_FOD_TRAN=0 then =1 ~2ms later.
+                                            // Debounce 15ms: if finger is still down (re-reported =1), keep HBM lit!
+                                            DOWN.store(false, Ordering::SeqCst);
+                                            std::thread::spawn(|| {
+                                                std::thread::sleep(std::time::Duration::from_millis(15));
+                                                if !DOWN.load(Ordering::SeqCst) {
+                                                    handle_fod_up();
+                                                }
+                                            });
+                                        } else {
+                                            handle_fod_up();
+                                        }
                                     }
                                 } else if ev.code == BTN_TOUCH && ev.value == 1 {
                                     // Software DT2W on Full-Screen AOD when FocalTech stays in active touch mode
@@ -604,15 +624,9 @@ fn fod_watch() {
                     }
 
                     if is_doze_off {
+                        // panel_doze_disable end fires on BOTH DOZE->ON and DOZE->OFF (when SOFOD icon hides).
+                        // NEVER clear SCREEN_OFF here (wait for is_bl_on), eliminating the 1-2s dead zone!
                         IN_DOZE.store(false, Ordering::SeqCst);
-                        // Do NOT fire HBM/arm-pulse on panel_doze_disable end while SOFOD is waking:
-                        // backlight is still 0 here (fires into a dark panel). Wait for is_bl_on below!
-                        if !SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst) {
-                            if SCREEN_OFF.swap(false, Ordering::SeqCst) {
-                                color_feature::notify_screen_off(false);
-                                arm();
-                            }
-                        }
                     }
 
                     // Only treat backlight-on as panel ready when NOT passively sitting in Doze
