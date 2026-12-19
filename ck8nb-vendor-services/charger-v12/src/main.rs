@@ -573,11 +573,12 @@ impl rsbinder::Remotable for ChargerBinderService {
                     20 => reply_ok_str(reply, &cycle_str), // GET_BATT_UI_CYCLE_COUNT
                     6 | 40 => reply_ok_str(reply, "1"),
                     31 => {
-                        // CHECK_FLAG_SUPPORT: return "1" for supported flags (including 30 = GET_CHARGER_INFO_UPDATE),
-                        // "0" for unsupported Battery Settings flags (prevents "unknown error")
+                        // CHECK_FLAG_SUPPORT (Unix convention in OplusBatteryService.getBroadcastDataFromHal:
+                        // 0 = supported -> runs getDataFromHalByUpdate(); -1 = unsupported -> runs old interface;
+                        // 1 = NEITHER runs!). Return "0" for supported flags, "-1" for unsupported.
                         let flag_id = arg1.trim().parse::<i32>().unwrap_or(arg2);
                         let supported = matches!(flag_id, 0 | 1 | 2 | 3 | 4 | 6 | 20 | 24 | 25 | 29 | 30);
-                        reply_ok_str(reply, if supported { "1" } else { "0" })
+                        reply_ok_str(reply, if supported { "0" } else { "-1" })
                     }
                     21 => reply_ok_str(reply, "0"), // GET_BATTERY_TYPE / isSiliconBattery -> false
                     14 => reply_ok_str(reply, "0,0,0"),
