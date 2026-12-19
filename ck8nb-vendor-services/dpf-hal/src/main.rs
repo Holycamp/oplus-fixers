@@ -276,12 +276,10 @@ fn is_finger_physically_down() -> Option<bool> {
 }
 
 #[inline]
-fn trigger_hbm_with_announce(announce: bool) {
+fn trigger_hbm_now() {
     if DOWN.load(Ordering::SeqCst) && !LIT.swap(true, Ordering::SeqCst) {
         if hbm(true) {
-            if announce {
-                announce_hbm_direct();
-            }
+            announce_hbm_direct();
             // Clean 2.5s max-HBM safety timeout (prevents permanently stuck HBM on missed up-event
             // without ever cutting off Goodix's 300-700ms optical capture like EVIOCGKEY did).
             let lit_gen = LAST_WAKE_MS.load(Ordering::SeqCst);
@@ -295,11 +293,6 @@ fn trigger_hbm_with_announce(announce: bool) {
             LIT.store(false, Ordering::SeqCst);
         }
     }
-}
-
-#[inline]
-fn trigger_hbm_now() {
-    trigger_hbm_with_announce(true);
 }
 
 /// Sends a clean `0 -> 1` pulse of `EV_KEY 195 (KEY_FOD_TRAN)` into `mtk-tpd`
@@ -339,25 +332,24 @@ fn force_hbm_after_wake() {
         return;
     }
 
-    let is_sofod = SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst);
-    // Re-apply HBM after panel wake. For SOFOD, light up HBM silently first without premature
-    // FULL_HBM_SET so Goodix doesn't start capturing 50ms before our clean arm pulse (which caused GF_ERROR_TOO_FAST).
+    // Always re-apply HBM after panel wake / first backlight write (prevents blink-off)
     LIT.store(false, Ordering::SeqCst);
-    trigger_hbm_with_announce(!is_sofod);
+    trigger_hbm_now();
 
-    if is_sofod && !SOFOD_REINJECTED.swap(true, Ordering::SeqCst) {
+    // If this wake was a SOFOD press, re-inject one clean FOD pulse after HBM + Keyguard settle,
+    // then send non-destructive HBM uevents. Only retry once at +350ms so we never abort Goodix mid-capture.
+    if SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst) && !SOFOD_REINJECTED.swap(true, Ordering::SeqCst) {
         std::thread::spawn(|| {
-            // Wait 90ms for panel HBM + Keyguard to finish waking cleanly
-            std::thread::sleep(std::time::Duration::from_millis(90));
+            // Primary pulse (+60ms after panel ready): panel is lit and Keyguard/Goodix is armed
+            std::thread::sleep(std::time::Duration::from_millis(60));
             if !DOWN.load(Ordering::SeqCst) || !SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst) {
                 return;
             }
             if !LIT.load(Ordering::SeqCst) {
-                trigger_hbm_with_announce(false);
+                trigger_hbm_now();
             }
-            // Single clean arm pulse now that HBM is solidly lit, THEN announce FULL_HBM_SET
             reinject_fod_down_into_tpd();
-            for delay_ms in [25u64, 35u64] {
+            for delay_ms in [15u64, 35u64] {
                 std::thread::sleep(std::time::Duration::from_millis(delay_ms));
                 if !DOWN.load(Ordering::SeqCst) || !SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst) {
                     return;
@@ -367,16 +359,30 @@ fn force_hbm_after_wake() {
                 }
             }
 
-            // Single cold-wake fallback after 450ms (right after Goodix's ~350-450ms capture window)
-            std::thread::sleep(std::time::Duration::from_millis(450));
+            // Single late fallback (+350ms) only if finger is still held and phone hasn't unlocked yet
+            std::thread::sleep(std::time::Duration::from_millis(350));
             if !DOWN.load(Ordering::SeqCst) || !SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst) {
                 return;
             }
             if !LIT.load(Ordering::SeqCst) {
-                trigger_hbm_with_announce(false);
+                trigger_hbm_now();
             }
             reinject_fod_down_into_tpd();
-            std::thread::sleep(std::time::Duration::from_millis(25));
+            std::thread::sleep(std::time::Duration::from_millis(18));
+            if DOWN.load(Ordering::SeqCst) && LIT.load(Ordering::SeqCst) {
+                send_full_hbm_uevent();
+            }
+
+            // Deep-sleep cold-wake guard (+300ms more = ~710ms total): only if finger is still held
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            if !DOWN.load(Ordering::SeqCst) || !SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst) {
+                return;
+            }
+            if !LIT.load(Ordering::SeqCst) {
+                trigger_hbm_now();
+            }
+            reinject_fod_down_into_tpd();
+            std::thread::sleep(std::time::Duration::from_millis(18));
             if DOWN.load(Ordering::SeqCst) && LIT.load(Ordering::SeqCst) {
                 send_full_hbm_uevent();
             }
@@ -766,8 +772,6 @@ fn fod_icon_visibility_watch() {
                 if contains_bytes(pkt, b"Not drawing due to not visible") {
                     let was_shown = FOD_SHOWN.swap(false, Ordering::SeqCst);
                     let since_wake = now_ms().saturating_sub(LAST_WAKE_MS.load(Ordering::SeqCst));
-                    // Ignore stale INVISIBLE draw events when waking from no-icon SOFOD
-                    // (panel wake alone is ~300ms; real unlock always transitions VISIBLE->INVISIBLE >=480ms after wake)
                     if !was_shown || (SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst) && since_wake < 480) {
                         continue;
                     }
@@ -827,26 +831,13 @@ fn main() {
             "dcf register failed: {e:?}; continuing DPF/FOD daemon"
         )),
     }
-    let xia_present = std::path::Path::new("/vendor/etc/init/init.xia.display.adaptor.rc").exists()
-        || std::path::Path::new("/vendor/bin/hw/vendor.xia.display.adaptor-V7@1.2-service").exists()
-        || std::fs::read_dir("/vendor/bin/hw")
-            .map(|d| {
-                d.flatten().any(|e| {
-                    e.file_name()
-                        .to_str()
-                        .map(|n| n.contains("xia.display.adaptor"))
-                        .unwrap_or(false)
-                })
-            })
-            .unwrap_or(false);
-    if xia_present {
-        logging::info("xia.display.adaptor present -> preserving its IDisplayPanelFeature/default (FOD/DCF/MixLut3D active)");
-    } else {
-        let binder = BnDisplayPanelFeature::new_binder(Dpf);
-        match hub::add_service(SERVICE_NAME, binder.as_binder()) {
-            Ok(()) => logging::info(&format!("registered {SERVICE_NAME}")),
-            Err(e) => {
-                logging::error(&format!("register failed: {e:?}; continuing pure FOD daemon"));
+    let binder = BnDisplayPanelFeature::new_binder(Dpf);
+    match hub::add_service(SERVICE_NAME, binder.as_binder()) {
+        Ok(()) => logging::info(&format!("registered {SERVICE_NAME}")),
+        Err(e) => {
+            logging::error(&format!("register failed: {e:?}; continuing pure FOD daemon"));
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(3600));
             }
         }
     }
