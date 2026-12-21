@@ -64,12 +64,12 @@ jobs:
 
       - name: Stage /vendor/ package + ONNX models
         run: |
-          mkdir -p dist/vendor/bin/hw dist/vendor/etc/ck8nb_face
+          mkdir -p dist/vendor/bin/hw dist/vendor/etc/face_models
           cp ck8nb-vendor-services/face-hal/target/aarch64-linux-android/release/ck8nb-face-hal dist/vendor/bin/hw/android.hardware.biometrics.face-service.default
           cp -r ck8nb-vendor-services/face-hal/vendor/. dist/vendor/ 2>/dev/null || true
-          cp .onnx-cache/*.onnx dist/vendor/etc/ck8nb_face/
+          cp .onnx-cache/*.onnx dist/vendor/etc/face_models/
           chmod 0755 dist/vendor/bin/hw/*
-          ls -lh dist/vendor/bin/hw/ dist/vendor/etc/ck8nb_face/
+          ls -lh dist/vendor/bin/hw/ dist/vendor/etc/face_models/
 
       - uses: actions/upload-artifact@v4
         with:
