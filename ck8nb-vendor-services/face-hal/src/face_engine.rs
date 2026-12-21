@@ -1,9 +1,9 @@
 //! Pure-Rust Triple-Neural Face Detection + Anti-Spoofing + Recognition Engine (v6).
-//! - Model 1: OpenCV YuNet (`/vendor/etc/ck8nb_face/yunet.onnx`, 233 KB, 640x640 BGR) -> real neural
+//! - Model 1: OpenCV YuNet (`/vendor/etc/face_models/yunet.onnx`, 233 KB, 640x640 BGR) -> real neural
 //!   face detection (score >= 0.80). Guarantees walls/ceilings/empty rooms NEVER register or unlock.
-//! - Model 2: MiniFASNetV2 (`/vendor/etc/ck8nb_face/liveness.onnx`, 1.67 MB, 2.7x 80x80 BGR) ->
+//! - Model 2: MiniFASNetV2 (`/vendor/etc/face_models/liveness.onnx`, 1.67 MB, 2.7x 80x80 BGR) ->
 //!   blocks printed photos and phone-screen spoofs.
-//! - Model 3: OpenCV SFace (`/vendor/etc/ck8nb_face/sface.onnx`, 112x112 BGR) -> 128-D deep identity
+//! - Model 3: OpenCV SFace (`/vendor/etc/face_models/sface.onnx`, 112x112 BGR) -> 128-D deep identity
 //!   embedding (cosine >= 0.48 across 2 consecutive sharp live frames).
 
 use std::fs;
@@ -18,9 +18,9 @@ pub const EMBED_DIM: usize = 128;
 pub const MAX_FACES_PER_USER: i32 = 5;
 pub const ENROLL_SAMPLES: usize = 6;
 
-const YUNET_MODEL_PATH: &str = "/vendor/etc/ck8nb_face/yunet.onnx";
-const SFACE_MODEL_PATH: &str = "/vendor/etc/ck8nb_face/sface.onnx";
-const LIVENESS_MODEL_PATH: &str = "/vendor/etc/ck8nb_face/liveness.onnx";
+const YUNET_MODEL_PATH: &str = "/vendor/etc/face_models/yunet.onnx";
+const SFACE_MODEL_PATH: &str = "/vendor/etc/face_models/sface.onnx";
+const LIVENESS_MODEL_PATH: &str = "/vendor/etc/face_models/liveness.onnx";
 
 const MAGIC: &[u8; 4] = b"CK8N";
 const VERSION: u32 = 6;
@@ -512,5 +512,4 @@ pub fn remove_faces(user_id: i32, ids: &[i32]) {
         let _ = fs::remove_file(format!("/data/vendor_de/{user_id}/facedata/sface_{id}.bin"));
         let _ = fs::remove_file(format!("/data/vendor_de/{user_id}/facedata/face_{id}.bin"));
     }
-    let _ = fs::remove_file(format!("/data/vendor_de/{user_id}/facedata/ck8nb_face_v2.bin"));
 }
