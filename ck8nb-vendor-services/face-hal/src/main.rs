@@ -171,15 +171,7 @@ impl Interface for FaceSession {}
 
 impl ISession for FaceSession {
     fn generateChallenge(&self) -> BinderResult<()> {
-        static CHALLENGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        release_active_camera();
-        let seq = CHALLENGE_SEQ.fetch_add(1, Ordering::SeqCst);
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
-        let raw = (0x434b_386e_0000_0000u64 ^ (ts << 12) ^ seq) | 1;
-        let challenge = (raw & 0x7fff_ffff_ffff_ffff) as i64;
+        let challenge: i64 = 0x434b_386e_4200_0005;
         log_info(&format!("generateChallenge -> {challenge:#x}"));
         let _ = self.cb.onChallengeGenerated(challenge);
         Ok(())
@@ -212,7 +204,7 @@ impl ISession for FaceSession {
         ));
         release_active_camera();
         let stop = Arc::new(AtomicBool::new(false));
-        *ACTIVE_STOP.lock().unwrap_or_else(|e| e.into_inner()) = Some(stop.clone());
+        *ACTIVE_STOP.lock().unwrap() = Some(stop.clone());
 
         if !init_neural_models() {
             log_err("enroll aborted: /vendor/etc/face_models/sface.onnx not loaded");
@@ -247,7 +239,7 @@ impl ISession for FaceSession {
                     return;
                 }
                 let now = Instant::now();
-                let mut ls = last_sample_cb.lock().unwrap_or_else(|e| e.into_inner());
+                let mut ls = last_sample_cb.lock().unwrap();
                 if now.duration_since(*ls) < Duration::from_millis(220) {
                     return;
                 }
@@ -255,7 +247,7 @@ impl ISession for FaceSession {
                     DetectResult::Good(emb, live) => {
                         *ls = now;
                         drop(ls);
-                        let mut vec = samples_cb.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut vec = samples_cb.lock().unwrap();
                         if vec.len() < ENROLL_SAMPLES {
                             vec.push(emb);
                             let count = vec.len();
@@ -288,7 +280,7 @@ impl ISession for FaceSession {
                     }
                     other => {
                         drop(ls);
-                        let mut lh = last_hint_cb.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut lh = last_hint_cb.lock().unwrap();
                         if now.duration_since(*lh) >= Duration::from_millis(450) {
                             *lh = now;
                             if let DetectResult::Spoof(p) = other {
@@ -311,7 +303,7 @@ impl ISession for FaceSession {
 
         match cam_res {
             Ok(cam) => {
-                *ACTIVE_CAM.lock().unwrap_or_else(|e| e.into_inner()) = Some(cam);
+                *ACTIVE_CAM.lock().unwrap() = Some(cam);
                 std::thread::spawn(move || {
                     let start = Instant::now();
                     while !stop_bg.load(Ordering::Relaxed)
@@ -352,7 +344,7 @@ impl ISession for FaceSession {
         log_info(&format!("ISession::authenticate user={} op={operationId}", self.user_id));
         release_active_camera();
         let stop = Arc::new(AtomicBool::new(false));
-        *ACTIVE_STOP.lock().unwrap_or_else(|e| e.into_inner()) = Some(stop.clone());
+        *ACTIVE_STOP.lock().unwrap() = Some(stop.clone());
 
         if !init_neural_models() {
             let _ = self.cb.onError(FaceError::HW_UNAVAILABLE, 0);
@@ -385,7 +377,7 @@ impl ISession for FaceSession {
                     return;
                 }
                 let now = Instant::now();
-                let mut lc = last_check_cb.lock().unwrap_or_else(|e| e.into_inner());
+                let mut lc = last_check_cb.lock().unwrap();
                 if now.duration_since(*lc) < Duration::from_millis(80) {
                     return;
                 }
@@ -431,7 +423,7 @@ impl ISession for FaceSession {
 
         match cam_res {
             Ok(cam) => {
-                *ACTIVE_CAM.lock().unwrap_or_else(|e| e.into_inner()) = Some(cam);
+                *ACTIVE_CAM.lock().unwrap() = Some(cam);
                 std::thread::spawn(move || {
                     let start = Instant::now();
                     while !stop_bg.load(Ordering::Relaxed)
@@ -453,9 +445,8 @@ impl ISession for FaceSession {
                         if cancelled {
                             let _ = cb.onError(FaceError::CANCELED, 0);
                         } else {
-                            log_info("authenticate: no match within timeout -> closing client cleanly");
+                            log_info("authenticate: no match within timeout");
                             let _ = cb.onAuthenticationFailed();
-                            let _ = cb.onError(FaceError::TIMEOUT, 0);
                         }
                     }
                 });
@@ -595,11 +586,6 @@ impl IFace for FaceHal {
         log_info(&format!("IFace::createSession sensor={sensorId} user={userId}"));
         let dir = format!("/data/vendor_de/{userId}/facedata");
         let _ = std::fs::create_dir_all(&dir);
-        if !list_enrolled_ids(userId).is_empty() {
-            std::thread::spawn(|| {
-                let _ = init_neural_models();
-            });
-        }
         Ok(BnSession::new_binder(FaceSession {
             user_id: userId,
             cb: cb.clone(),
@@ -608,7 +594,10 @@ impl IFace for FaceHal {
 }
 
 fn main() {
-    log_info("FaceHal v5 starting (SFace + MiniFASNetV2 Anti-Spoofing AIDL Face HAL, lazy model load)");
+    log_info("FaceHal v6 starting (SFace + MiniFASNetV2 Anti-Spoofing AIDL Face HAL)");
+    std::thread::spawn(|| {
+        let _ = init_neural_models();
+    });
     if let Err(e) = ProcessState::init_default() {
         log_err(&format!("binder init failed: {e:?}"));
         std::process::exit(1);
