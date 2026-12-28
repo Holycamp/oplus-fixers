@@ -7,3 +7,5 @@ service vendor.touch-hal /vendor/bin/hw/vendor.oplus.hardware.touch-service
     user root
     group system
     interface aidl vendor.oplus.hardware.touch.IOplusTouch/default
+    oom_score_adj -1000
+    restart_period 5
