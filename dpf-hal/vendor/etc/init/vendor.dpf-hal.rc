@@ -1,0 +1,7 @@
+service vendor.dpf-hal /vendor/bin/hw/vendor.oplus.hardware.displaypanelfeature-service
+    class late_start
+    user root
+    group system
+    interface aidl vendor.oplus.hardware.displaycolorfeature.IDisplayColorFeature/default
+    interface aidl vendor.oplus.hardware.display.MixLut3D.IMixLut3D/default
+    restart_period 5
