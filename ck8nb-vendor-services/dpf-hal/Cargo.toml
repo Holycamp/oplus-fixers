@@ -1,6 +1,6 @@
 [package]
 name = "dpf-hal"
-version = "0.9.40"
+version = "0.9.42"
 edition = "2021"
 license = "Apache-2.0"
 description = "vendor.oplus.hardware.displaypanelfeature + displaycolorfeature + MixLut3D AIDL HAL for CK8nB"
@@ -20,7 +20,7 @@ rsbinder-aidl = "=0.13.0"
 
 [profile.release]
 opt-level = "s"
-lto = "fat"
-codegen-units = 1
+lto = "thin"
+codegen-units = 4
 panic = "abort"
 strip = true

@@ -1,6 +1,6 @@
 [package]
 name = "ck8nb-face-hal"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 
 [[bin]]
@@ -16,6 +16,6 @@ tract-onnx = "0.23"
 rsbinder-aidl = "0.13"
 
 [profile.release]
-lto = "fat"
-codegen-units = 1
+lto = "thin"
+codegen-units = 4
 strip = true

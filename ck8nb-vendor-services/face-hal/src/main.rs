@@ -554,7 +554,7 @@ impl Interface for FaceHal {}
 
 impl IFace for FaceHal {
     fn getSensorProps(&self) -> BinderResult<Vec<SensorProps>> {
-        log_info("IFace::getSensorProps");
+        log_info(&format!("IFace::getSensorProps (maxEnrollmentsPerUser={MAX_FACES_PER_USER})"));
         Ok(vec![SensorProps {
             commonProps: CommonProps {
                 sensorId: 1,

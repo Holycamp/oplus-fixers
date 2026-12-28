@@ -88,6 +88,54 @@ const PATH_BCC_CURRENT: &str = "/sys/devices/platform/charger/bcc_current";
 const PATH_INPUT_LIMIT: &str = "/sys/class/power_supply/charger/input_current_limit";
 const PATH_ADAPTER_CAP: &str = "/sys/devices/platform/charger/adapter_capacity";
 const PATH_TA_POWER: &str = "/sys/class/power_supply/tran-auto-test/ta_power";
+const PATH_CHG_CTRL_LIMIT: &str = "/sys/class/power_supply/battery/charge_control_limit";
+const PATH_INPUT_SUSPEND: &str = "/sys/class/power_supply/battery/input_suspend";
+const PATH_TRAN_AICHG_DISABLE: &str = "/sys/devices/platform/charger/tran_aichg_disable_charger";
+const PATH_MTK_CURRENT_CMD: &str = "/proc/mtk_battery_cmd/current_cmd";
+/// Safe full-speed thermal hysteresis in tenths of °C:
+/// - Below 45.0°C (and <95% SOC on wall charger): clears MTK thermal current_cmd ("0 0") and ColorOS throttles.
+/// - At >=45.0°C: hands full control back to MTK thermal_manager + ColorOS until temp cools to <=44.0°C.
+const FULL_SPEED_STOP_TEMP_DECIC: i32 = 450;
+const FULL_SPEED_RESUME_TEMP_DECIC: i32 = 440;
+const FULL_SPEED_MAX_CAP: i32 = 95;
+static THERMAL_THROTTLED: AtomicBool = AtomicBool::new(false);
+
+fn is_thermal_throttled(temp_decic: i32) -> bool {
+    if temp_decic >= FULL_SPEED_STOP_TEMP_DECIC {
+        THERMAL_THROTTLED.store(true, Ordering::Relaxed);
+        true
+    } else if temp_decic <= FULL_SPEED_RESUME_TEMP_DECIC {
+        THERMAL_THROTTLED.store(false, Ordering::Relaxed);
+        false
+    } else {
+        THERMAL_THROTTLED.load(Ordering::Relaxed)
+    }
+}
+
+fn sync_full_speed_charge_guard(online: bool, pc_online: bool, bypass: bool, temp_decic: i32, cap: i32) {
+    if !online || pc_online || bypass {
+        THERMAL_THROTTLED.store(false, Ordering::Relaxed);
+        return;
+    }
+    if is_thermal_throttled(temp_decic) || cap >= FULL_SPEED_MAX_CAP {
+        return;
+    }
+    // Clear MTK thermal_manager current_cmd throttle back to unthrottled ("0 0")
+    if let Ok(cur_cmd) = fs::read_to_string(PATH_MTK_CURRENT_CMD) {
+        if cur_cmd.trim() != "0 0" {
+            let _ = write_sysfs_str(PATH_MTK_CURRENT_CMD, "0 0");
+        }
+    }
+    if read_sysfs_i32(PATH_CHG_CTRL_LIMIT, 0) > 0 {
+        let _ = write_sysfs_str(PATH_CHG_CTRL_LIMIT, "0");
+    }
+    if read_sysfs_i32(PATH_TRAN_AICHG_DISABLE, 0) > 0 {
+        let _ = write_sysfs_str(PATH_TRAN_AICHG_DISABLE, "0");
+    }
+    if read_sysfs_i32(PATH_INPUT_SUSPEND, 0) > 0 {
+        let _ = write_sysfs_str(PATH_INPUT_SUSPEND, "0");
+    }
+}
 const PATH_CYCLE_COUNT: &str = "/sys/class/power_supply/battery/cycle_count";
 const PATH_CHARGE_FULL: &str = "/sys/class/power_supply/battery/charge_full";
 const PATH_TRAN_CYCLE: &str = "/sys/class/power_supply/tran-auto-test/bat_cycle";
@@ -306,6 +354,8 @@ fn read_snapshot_fresh() -> ChgSnapshot {
         && !is_pc_sdp
         && (ta_w >= 20 || vbus_mv >= 6500 || live_watts >= 15);
 
+    sync_full_speed_charge_guard(online, is_pc_sdp, bypass, temp, cap);
+
     let ac_online = online && !is_pc_sdp;
     let pc_online = online && is_pc_sdp;
 
@@ -438,14 +488,32 @@ fn parse_enable_str(s: &str) -> bool {
     trimmed.parse::<i32>().unwrap_or(0) > 0
 }
 
+/// Returns real ColorOS UI decimal SOC string (`"<soc_x100>+<rate>"`) for any charging speed,
+/// or `"0,0"` when unplugged / in bypass / full, without ever faking 68W wattage.
+fn build_ui_soc_decimal(s: &ChgSnapshot) -> String {
+    if !s.online || s.bypass || s.cap >= 100 {
+        return "0,0".to_string();
+    }
+    let soc_x100 = (s.cap.clamp(0, 99) * 100).max(100);
+    let rate = if s.live_watts >= 25 {
+        90
+    } else if s.live_watts >= 15 {
+        60
+    } else if s.live_watts >= 8 {
+        30
+    } else {
+        15
+    };
+    format!("{soc_x100}+{rate}")
+}
+
 fn build_json_update() -> String {
     let s = get_snapshot();
     let rm = (s.cap * s.fcc_mah) / 100;
     let bypass = if s.bypass { 1 } else { 0 };
-    let show_decimal = s.online && !s.bypass;
-    let icon = if show_decimal { 3 } else { 0 };
-    let power = if show_decimal { s.live_watts.max(68) } else { 0 };
-    let fast = if show_decimal { 1 } else { 0 };
+    let icon = if s.fast_chg { 3 } else { 0 };
+    let power = if s.online && !s.bypass { s.live_watts } else { 0 };
+    let fast = if s.fast_chg { 1 } else { 0 };
 
     format!(
         "{{\"Update\":{{\"uiIconType\":{},\"uiPower\":{},\"cpaPower\":{},\"fastCharge\":{},\"isSupportSpeedCharge\":1,\"ppsCharging\":0,\"ppsChargePower\":0,\"bypassChgStatus\":{},\"notifyCode\":0,\"batteryRm\":{},\"batteryFcc\":{},\"chargeTimeRemaining\":0,\"otgOnline\":0,\"usbStatus\":0,\"shortCHwStatus\":0,\"shortIcOtpStatus\":0,\"bmsStatus\":0}}}}",
@@ -458,18 +526,19 @@ fn build_soh_mesg() -> String {
     let rm = (s.cap * s.fcc_mah) / 100;
     let cc = rm * 1000;
 
+    let dec_val = if s.online && !s.bypass && s.cap < 100 { s.cap.clamp(0, 99) * 100 } else { 0 };
+    let dec_rate = if !s.online || s.bypass || s.cap >= 100 { 0 } else if s.live_watts >= 25 { 90 } else if s.live_watts >= 15 { 60 } else { 30 };
     format!(
-        "soh={};fcc={};rm={};cc={};vol={};temp={};cur={};soc={};batt_auth=1;cycle={};qmax={}",
-        s.soh, s.fcc_mah, rm, cc, s.vol_mv, s.temp, s.cur_ma, s.cap, s.cycle, s.fcc_mah
+        "soh={};fcc={};rm={};cc={};vol={};temp={};cur={};soc={};batt_auth=1;cycle={};qmax={};soc_decimal={};soc_decimal_rate={}",
+        s.soh, s.fcc_mah, rm, cc, s.vol_mv, s.temp, s.cur_ma, s.cap, s.cycle, s.fcc_mah, dec_val, dec_rate
     )
 }
 
 fn build_exchange_mesg() -> String {
     let s = get_snapshot();
     let rm = (s.cap * s.fcc_mah) / 100;
-    let show_decimal = s.online && !s.bypass;
-    let fast_type = if show_decimal { 300 } else { 0 };
-    let vooc_ing = if show_decimal { 1 } else { 0 };
+    let fast_type = if s.fast_chg { 300 } else { 0 };
+    let vooc_ing = if s.fast_chg { 1 } else { 0 };
     let pps_ing = 0;
     let pps_pwr = 0;
     let usb_in = s.input_ma;
@@ -540,10 +609,10 @@ impl rsbinder::Remotable for ChargerBinderService {
                 reply_ok_str(reply, &build_soh_mesg())
             }
             76 => {
-                // healthd_update_ui_soc_decimal() -> String
+                // healthd_update_ui_soc_decimal() -> String (real SOC decimal at any speed)
                 let snap = get_snapshot();
-                let s = if snap.online && !snap.bypass { "5000+0" } else { "0,0" };
-                reply_ok_str(reply, s)
+                let dec = build_ui_soc_decimal(&snap);
+                reply_ok_str(reply, &dec)
             }
             79 | 126 => {
                 // queryChargeInfo() / getBattGaugeInfo() -> String
@@ -564,13 +633,10 @@ impl rsbinder::Remotable for ChargerBinderService {
                 if arg1.contains("Update") || cmd == 30 {
                     return reply_ok_str(reply, &build_json_update());
                 }
-                let show_decimal = s.online && !s.bypass;
-                let dec_watts = s.live_watts.max(68).to_string();
+                let real_watts = if s.online && !s.bypass { s.live_watts.to_string() } else { "0".to_string() };
                 match cmd {
-                    0 => reply_ok_str(reply, if show_decimal { "3" } else { "0" }),
-                    1 | 2 | 3 | 4 => reply_ok_str(reply, if show_decimal { "68" } else { "0" }), // force decimal SOC at any speed
-                    5 => reply_ok_str(reply, if show_decimal { "34" } else { "0" }),
-                    20 => reply_ok_str(reply, if show_decimal { &dec_watts } else { "0" }),
+                    0 => reply_ok_str(reply, if s.fast_chg { "3" } else if s.online && !s.bypass { "1" } else { "0" }),
+                    1 | 2 | 3 | 4 | 5 | 20 => reply_ok_str(reply, &real_watts),
                     6 | 40 => reply_ok_str(reply, "1"),
                     31 => reply_ok_str(reply, "0"), // 0 -> OplusBatteryService uses Update JSON cleanly (no unknown error)
                     21 => reply_ok_str(reply, "0"), // cmd 21 verified: ChargeHelper.isSiliconBattery() -> false
@@ -597,7 +663,7 @@ impl rsbinder::Remotable for ChargerBinderService {
             11 | 24 => {
                 // getBattVoocChgIng() / getFastCharge() -> 1 while charging from any source
                 let s = get_snapshot();
-                reply_ok_i32(reply, if s.online && !s.bypass { 1 } else { 0 })
+                reply_ok_i32(reply, if s.fast_chg { 1 } else { 0 })
             }
             9 | 32 | 36 | 37 => {
                 // getBattShortIcOtpStatus / getPsyBatteryNotify / getPsyBatteryShortFeature / getPsyBatteryShortStatus
@@ -637,14 +703,14 @@ impl rsbinder::Remotable for ChargerBinderService {
                 reply_ok_i32(reply, get_snapshot().temp)
             }
             40 => {
-                // getPsyChargeTech() (3 = SuperVOOC at any speed for decimal SOC)
+                // getPsyChargeTech() (3 = SuperVOOC on genuine fast charge, 0 otherwise)
                 let s = get_snapshot();
-                reply_ok_i32(reply, if s.online && !s.bypass { 3 } else { 0 })
+                reply_ok_i32(reply, if s.fast_chg { 3 } else { 0 })
             }
             41 => {
-                // getPsyFastChgType() (300 = SuperVOOC fast_chg_type for .XX% decimal SOC)
+                // getPsyFastChgType() (300 = SuperVOOC on genuine fast charge, 0 otherwise)
                 let s = get_snapshot();
-                reply_ok_i32(reply, if s.online && !s.bypass { 300 } else { 0 })
+                reply_ok_i32(reply, if s.fast_chg { 300 } else { 0 })
             }
             42 | 60 => {
                 // getPsyInputCurrent() / getUsbInputCurrentNow() (real mA)
@@ -708,7 +774,11 @@ impl rsbinder::Remotable for ChargerBinderService {
                         }
                     }
                     7 => {
-                        let _ = write_sysfs_str(PATH_BCC_CURRENT, arg1.trim());
+                        // Only allow ColorOS bcc_current software throttling at >= 45.0°C or >= 95% SOC
+                        let snap = get_snapshot();
+                        if is_thermal_throttled(snap.temp) || snap.cap >= FULL_SPEED_MAX_CAP {
+                            let _ = write_sysfs_str(PATH_BCC_CURRENT, arg1.trim());
+                        }
                     }
                     _ => {}
                 }
@@ -730,7 +800,7 @@ impl rsbinder::Remotable for ChargerBinderService {
 }
 
 fn main() {
-    log_info("OplusChargerV12 v12.13 (DEX-Verified V12 Table + Any-Speed Decimal SOC + Real SOH + Safe Bypass) starting");
+    log_info("OplusChargerV12 v12.16 (Real Watts + Any-Speed Decimal SOC + 45C/95% MTK Full-Speed Guard + Safe Bypass) starting");
     for &p in BYPASS_PATHS {
         let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o666));
     }

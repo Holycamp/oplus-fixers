@@ -21,6 +21,7 @@ use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 
 const HBM_NODE: &str = "/sys/kernel/tran_display/lcm_hbm_state";
+const BL_NODE: &str = "/sys/class/leds/lcd-backlight/brightness";
 const EV_KEY: u16 = 0x01;
 const EV_ABS: u16 = 0x03;
 const KEY_FOD_TRAN: u16 = 195;   // 0x00c3 FocalTech FOD down/up
@@ -105,6 +106,50 @@ fn hbm(on: bool) -> bool {
 
 static SCREEN_OFF: AtomicBool = AtomicBool::new(false);
 static IN_DOZE: AtomicBool = AtomicBool::new(false);
+static LAST_AWAKE_BL: AtomicI32 = AtomicI32::new(0);
+static HBM_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn read_bl_level() -> i32 {
+    std::fs::read_to_string(BL_NODE)
+        .ok()
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .unwrap_or(-1)
+}
+
+fn snapshot_awake_bl() {
+    if !SCREEN_OFF.load(Ordering::Relaxed) && !IN_DOZE.load(Ordering::Relaxed) && !LIT.load(Ordering::Relaxed) {
+        let bl = read_bl_level();
+        if (15..=511).contains(&bl) {
+            LAST_AWAKE_BL.store(bl, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Guards against MTK NT37703 AOD/SOFOD unlock race where `lcm_hbm_state=0` restores the
+/// pre-HBM AOD minimum brightness (`<= 2`) and leaves the panel stuck dim until reboot.
+fn guard_post_hbm_backlight() {
+    let gen = HBM_GEN.load(Ordering::SeqCst);
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(65));
+        if HBM_GEN.load(Ordering::SeqCst) != gen
+            || LIT.load(Ordering::SeqCst)
+            || DOWN.load(Ordering::SeqCst)
+            || SCREEN_OFF.load(Ordering::SeqCst)
+            || IN_DOZE.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        let cur = read_bl_level();
+        if (0..=2).contains(&cur) {
+            let saved = LAST_AWAKE_BL.load(Ordering::Relaxed);
+            let restore = if saved >= 15 { saved.min(450) } else { 80 };
+            let _ = std::fs::write(BL_NODE, restore.to_string());
+            logging::info(&format!(
+                "post-HBM backlight guard: panel stuck at {cur} while awake -> restored {restore}"
+            ));
+        }
+    });
+}
 static FOD_SHOWN: AtomicBool = AtomicBool::new(false);
 static ICON_WATCH_ACTIVE: AtomicBool = AtomicBool::new(false);
 static DOWN: AtomicBool = AtomicBool::new(false);
@@ -214,7 +259,7 @@ fn send_full_hbm_uevent() {
         addr.nl_family = libc::AF_NETLINK as u16;
         addr.nl_pid = 0;
         addr.nl_groups = 1;
-        let msg: &[u8] = b"change@/devices/virtual/ck8nb/hbm\0ACTION=change\0DEVPATH=/devices/virtual/ck8nb/hbm\0SUBSYSTEM=ck8nb\0TRAN_FULL_HBM_EVENT=FULL_HBM_SET\0";
+        let msg: &[u8] = b"change@/devices/virtual/tran_display/hbm\0ACTION=change\0DEVPATH=/devices/virtual/tran_display/hbm\0SUBSYSTEM=tran_display\0TRAN_FULL_HBM_EVENT=FULL_HBM_SET\0";
         let _ = libc::sendto(
             fd,
             msg.as_ptr() as *const libc::c_void,
@@ -278,14 +323,14 @@ fn is_finger_physically_down() -> Option<bool> {
 #[inline]
 fn trigger_hbm_now() {
     if DOWN.load(Ordering::SeqCst) && !LIT.swap(true, Ordering::SeqCst) {
+        snapshot_awake_bl();
+        let lit_gen = HBM_GEN.fetch_add(1, Ordering::SeqCst) + 1;
         if hbm(true) {
             announce_hbm_direct();
-            // Clean 2.5s max-HBM safety timeout (prevents permanently stuck HBM on missed up-event
-            // without ever cutting off Goodix's 300-700ms optical capture like EVIOCGKEY did).
-            let lit_gen = LAST_WAKE_MS.load(Ordering::SeqCst);
+            // Clean 2.5s max-HBM safety timeout keyed by HBM_GEN (never kills a newer touch)
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(2500));
-                if LIT.load(Ordering::SeqCst) && LAST_WAKE_MS.load(Ordering::SeqCst) == lit_gen {
+                if LIT.load(Ordering::SeqCst) && HBM_GEN.load(Ordering::SeqCst) == lit_gen {
                     handle_fod_up();
                 }
             });
@@ -439,6 +484,7 @@ fn handle_fod_up() {
     SOFOD_REINJECTED.store(false, Ordering::SeqCst);
     if LIT.swap(false, Ordering::SeqCst) {
         let _ = hbm(false);
+        guard_post_hbm_backlight();
     }
 }
 
@@ -631,6 +677,9 @@ fn fod_watch() {
 
                     // Only treat backlight-on as panel ready when NOT passively sitting in Doze
                     // (AOD/SOFOD icon brightness write must keep IN_DOZE=true).
+                    if is_bl_on && !IN_DOZE.load(Ordering::SeqCst) && !LIT.load(Ordering::SeqCst) {
+                        snapshot_awake_bl();
+                    }
                     if is_bl_on && (!IN_DOZE.load(Ordering::SeqCst) || SOFOD_WAKE_ACTIVE.load(Ordering::SeqCst)) {
                         let was_doze = IN_DOZE.swap(false, Ordering::SeqCst);
                         let was_off = SCREEN_OFF.swap(false, Ordering::SeqCst);
@@ -831,6 +880,7 @@ fn fod_icon_visibility_watch() {
                         {
                             LIT.store(false, Ordering::SeqCst);
                             let _ = hbm(false);
+                            guard_post_hbm_backlight();
                         }
                     });
                 } else if contains_bytes(pkt, b"Start draw")
@@ -876,8 +926,17 @@ fn main() {
             "dcf register failed: {e:?}; continuing DPF/FOD daemon"
         )),
     }
-    let xia_present = std::path::Path::new("/vendor/bin/hw/xia.display.adaptor").exists()
-        || std::path::Path::new("/odm/bin/hw/xia.display.adaptor").exists();
+    let xia_present = ["/vendor/bin/hw", "/odm/bin/hw"].iter().any(|dir| {
+        std::fs::read_dir(dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| {
+                let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+                n.contains("xia") && n.contains("display") && n.contains("adaptor")
+            })
+    });
     if xia_present {
         logging::info("xia.display.adaptor present -> preserving its IDisplayPanelFeature/default (FOD/DCF/MixLut3D active)");
     } else {
