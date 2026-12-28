@@ -92,6 +92,7 @@ const PATH_CHG_CTRL_LIMIT: &str = "/sys/class/power_supply/battery/charge_contro
 const PATH_INPUT_SUSPEND: &str = "/sys/class/power_supply/battery/input_suspend";
 const PATH_TRAN_AICHG_DISABLE: &str = "/sys/devices/platform/charger/tran_aichg_disable_charger";
 const PATH_MTK_CURRENT_CMD: &str = "/proc/mtk_battery_cmd/current_cmd";
+const PATH_THERMAL_THROTTLE: &str = "/sys/devices/platform/charger/Thermal_throttle";
 /// Safe full-speed thermal hysteresis in tenths of °C:
 /// - Below 45.0°C (and <95% SOC on wall charger): clears MTK thermal current_cmd ("0 0") and ColorOS throttles.
 /// - At >=45.0°C: hands full control back to MTK thermal_manager + ColorOS until temp cools to <=44.0°C.
@@ -134,6 +135,9 @@ fn sync_full_speed_charge_guard(online: bool, pc_online: bool, bypass: bool, tem
     }
     if read_sysfs_i32(PATH_INPUT_SUSPEND, 0) > 0 {
         let _ = write_sysfs_str(PATH_INPUT_SUSPEND, "0");
+    }
+    if read_sysfs_i32(PATH_THERMAL_THROTTLE, 0) > 0 {
+        let _ = write_sysfs_str(PATH_THERMAL_THROTTLE, "0");
     }
 }
 const PATH_CYCLE_COUNT: &str = "/sys/class/power_supply/battery/cycle_count";
@@ -488,11 +492,11 @@ fn parse_enable_str(s: &str) -> bool {
     trimmed.parse::<i32>().unwrap_or(0) > 0
 }
 
-/// Returns real ColorOS UI decimal SOC string (`"<soc_x100>+<rate>"`) for any charging speed,
-/// or `"0,0"` when unplugged / in bypass / full, without ever faking 68W wattage.
+/// Returns ColorOS 17 UI decimal SOC 8-field CSV (`"<soc_x100>,<rate>,0,0,0,0,0,0"`) while charging
+/// (both screen ON and screen OFF), or `"0,0,0,0,0,0,0,0"` when unplugged / in bypass / full.
 fn build_ui_soc_decimal(s: &ChgSnapshot) -> String {
     if !s.online || s.bypass || s.cap >= 100 {
-        return "0,0".to_string();
+        return "0,0,0,0,0,0,0,0".to_string();
     }
     let soc_x100 = (s.cap.clamp(0, 99) * 100).max(100);
     let rate = if s.live_watts >= 25 {
@@ -504,7 +508,7 @@ fn build_ui_soc_decimal(s: &ChgSnapshot) -> String {
     } else {
         15
     };
-    format!("{soc_x100}+{rate}")
+    format!("{soc_x100},{rate},0,0,0,0,0,0")
 }
 
 fn build_json_update() -> String {
@@ -514,10 +518,16 @@ fn build_json_update() -> String {
     let icon = if s.fast_chg { 3 } else { 0 };
     let power = if s.online && !s.bypass { s.live_watts } else { 0 };
     let fast = if s.fast_chg { 1 } else { 0 };
+    let rem_min = if s.online && !s.bypass && s.cap < 100 {
+        let base_min = if s.fast_chg { 55 } else { 110 };
+        (((100 - s.cap).max(1) * base_min) / 100).max(1)
+    } else {
+        0
+    };
 
     format!(
-        "{{\"Update\":{{\"uiIconType\":{},\"uiPower\":{},\"cpaPower\":{},\"fastCharge\":{},\"isSupportSpeedCharge\":1,\"ppsCharging\":0,\"ppsChargePower\":0,\"bypassChgStatus\":{},\"notifyCode\":0,\"batteryRm\":{},\"batteryFcc\":{},\"chargeTimeRemaining\":0,\"otgOnline\":0,\"usbStatus\":0,\"shortCHwStatus\":0,\"shortIcOtpStatus\":0,\"bmsStatus\":0}}}}",
-        icon, power, power, fast, bypass, rm, s.fcc_mah
+        "{{\"Update\":{{\"uiIconType\":{},\"uiPower\":{},\"cpaPower\":{},\"fastCharge\":{},\"isSupportSpeedCharge\":1,\"ppsCharging\":0,\"ppsChargePower\":0,\"bypassChgStatus\":{},\"notifyCode\":0,\"batteryRm\":{},\"batteryFcc\":{},\"chargeTimeRemaining\":{},\"otgOnline\":0,\"usbStatus\":0,\"shortCHwStatus\":0,\"shortIcOtpStatus\":0,\"bmsStatus\":0}}}}",
+        icon, power, power, fast, bypass, rm, s.fcc_mah, rem_min
     )
 }
 
@@ -800,7 +810,7 @@ impl rsbinder::Remotable for ChargerBinderService {
 }
 
 fn main() {
-    log_info("OplusChargerV12 v12.16 (Real Watts + Any-Speed Decimal SOC + 45C/95% MTK Full-Speed Guard + Safe Bypass) starting");
+    log_info("OplusChargerV12 v12.17 (Real Watts + ColorOS17 8-Field CSV Decimal SOC + 45C/95% MTK Full-Speed Guard + Safe Bypass) starting");
     for &p in BYPASS_PATHS {
         let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o666));
     }

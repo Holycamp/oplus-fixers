@@ -314,13 +314,16 @@ impl ISession for FaceSession {
                     }
                     let was_done = done.load(Ordering::SeqCst);
                     let was_cancelled = stop_bg.load(Ordering::SeqCst);
-                    if let Ok(mut cam_g) = ACTIVE_CAM.lock() {
-                        if let Ok(st_g) = ACTIVE_STOP.lock() {
+                    let old_cam = ACTIVE_CAM.lock().ok().and_then(|mut cam_g| {
+                        ACTIVE_STOP.lock().ok().and_then(|st_g| {
                             if st_g.as_ref().map(|a| Arc::ptr_eq(a, &stop_bg)).unwrap_or(true) {
-                                cam_g.take();
+                                cam_g.take()
+                            } else {
+                                None
                             }
-                        }
-                    }
+                        })
+                    });
+                    drop(old_cam);
                     if !was_done {
                         if was_cancelled {
                             let _ = cb.onError(FaceError::CANCELED, 0);
@@ -434,19 +437,22 @@ impl ISession for FaceSession {
                     }
                     let ok = matched.load(Ordering::SeqCst);
                     let cancelled = stop_bg.load(Ordering::SeqCst);
-                    if let Ok(mut cam_g) = ACTIVE_CAM.lock() {
-                        if let Ok(st_g) = ACTIVE_STOP.lock() {
+                    let old_cam = ACTIVE_CAM.lock().ok().and_then(|mut cam_g| {
+                        ACTIVE_STOP.lock().ok().and_then(|st_g| {
                             if st_g.as_ref().map(|a| Arc::ptr_eq(a, &stop_bg)).unwrap_or(true) {
-                                cam_g.take();
+                                cam_g.take()
+                            } else {
+                                None
                             }
-                        }
-                    }
+                        })
+                    });
+                    drop(old_cam);
                     if !ok {
                         if cancelled {
                             let _ = cb.onError(FaceError::CANCELED, 0);
                         } else {
-                            log_info("authenticate: no match within timeout");
-                            let _ = cb.onAuthenticationFailed();
+                            log_info("authenticate: no match within timeout -> FaceError::TIMEOUT");
+                            let _ = cb.onError(FaceError::TIMEOUT, 0);
                         }
                     }
                 });
@@ -594,7 +600,7 @@ impl IFace for FaceHal {
 }
 
 fn main() {
-    log_info("FaceHal v6 starting (SFace + MiniFASNetV2 Anti-Spoofing AIDL Face HAL)");
+    log_info("FaceHal v0.4.2 starting (SFace + MiniFASNetV2, MAX_FACES=5, TIMEOUT-clean)");
     std::thread::spawn(|| {
         let _ = init_neural_models();
     });
