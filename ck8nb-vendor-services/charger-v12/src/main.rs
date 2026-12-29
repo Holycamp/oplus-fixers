@@ -148,6 +148,16 @@ fn sync_full_speed_charge_guard(online: bool, pc_online: bool, bypass: bool, tem
     if read_sysfs_i32(PATH_THERMAL_THROTTLE, 0) > 0 {
         let _ = write_sysfs_str(PATH_THERMAL_THROTTLE, "0");
     }
+    // Restore ColorOS bcc_current after thermal cooldown (<=44.0C) so 33W resumes immediately
+    static BCC_WRITABLE: AtomicBool = AtomicBool::new(true);
+    if BCC_WRITABLE.load(Ordering::Relaxed) {
+        let bcc = read_sysfs_i32(PATH_BCC_CURRENT, 0);
+        if bcc > 0 && bcc < 5500 {
+            if !write_sysfs_str(PATH_BCC_CURRENT, "6000") {
+                BCC_WRITABLE.store(false, Ordering::Relaxed);
+            }
+        }
+    }
     // Clear Transsion tran_set_current thermal cap (e.g. "1700000,2100000") below 45C / 95% SOC;
     // disable further writes if kernel rejects with EINVAL so logcat stays silent.
     static TRAN_CURRENT_WRITABLE: AtomicBool = AtomicBool::new(true);
@@ -623,11 +633,8 @@ fn build_ui_soc_decimal(s: &ChgSnapshot) -> String {
     }
     let soc_x100 = s.soc_x100.clamp(100, 9999);
     let chg_ma = s.bat_chg_ma.max(0);
-    let rate = if chg_ma <= 20 {
-        0
-    } else {
-        (chg_ma / 60).clamp(5, 100)
-    };
+    // Always keep decimal rate >= 5 while plugged in & charging (Slow, VOOC, or SuperVOOC)
+    let rate = (chg_ma / 60).clamp(5, 100);
     format!("{rate},{soc_x100},0,0,0,0,0,0")
 }
 
@@ -956,7 +963,7 @@ impl rsbinder::Remotable for ChargerBinderService {
 }
 
 fn main() {
-    log_info("OplusChargerV12 v12.21 (3-Tier <20W Normal / 20-32W VOOC / >=33W SuperVOOC + Live mA Decimals + 33W Guard + OTG Fix) starting");
+    log_info("OplusChargerV12 v12.23 (3-Tier <20W Normal / 20-32W VOOC / >=33W SuperVOOC + Always-On Watts/Decimals + 33W Thermal Guard + OTG Fix) starting");
     for &p in BYPASS_PATHS {
         let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o666));
     }

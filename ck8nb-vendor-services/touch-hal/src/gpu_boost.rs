@@ -20,15 +20,17 @@ const GED_BOOST_PATH: &str = "/sys/kernel/ged/hal/custom_boost_gpu_freq";
 const DDR_REQ_PATH: &str = "/sys/kernel/helio-dvfsrc/dvfsrc_req_ddr_opp";
 const BATT_TEMP_PATH: &str = "/sys/class/power_supply/battery/temp";
 
-const GPU_OPP_NORMAL: &str = "13"; // 705 MHz
-const GPU_OPP_WARM: &str = "18";   // 634 MHz (>= 40.0 C thermal guard)
+const GPU_OPP_NORMAL: &str = "13"; // 705 MHz (<= 44.0 C full speed)
+const GPU_OPP_WARM: &str = "18";   // 634 MHz (>= 45.0 C unified thermal throttle)
 const GPU_OPP_IDLE: &str = "32";   // 350 MHz idle floor
 
 const DDR_OPP_ACTIVE: &str = "2";  // 3068 MHz (3.8x idle bandwidth for 120Hz Kawase blur)
 const DDR_OPP_IDLE: &str = "-1";   // Release DVFSRC request -> 800 MHz idle
 
-const WARM_TEMP_DECIC: i32 = 400;  // 40.0 C
-const HOLD_MS: u64 = 900;          // Fling/blur deceleration tail
+const THROTTLE_STOP_TEMP_DECIC: i32 = 450;   // >= 45.0 C throttle
+const THROTTLE_RESUME_TEMP_DECIC: i32 = 440; // <= 44.0 C resume full speed
+const HOLD_TAP_MS: u64 = 350;                // Short tap/typing ripple (saves battery & temp)
+const HOLD_FLING_MS: u64 = 800;              // 120 Hz swipe/fling/blur deceleration tail
 
 const EV_KEY: u16 = 0x01;
 const EV_ABS: u16 = 0x03;
@@ -86,12 +88,20 @@ fn open_touch_input() -> Option<(RawFd, String)> {
     None
 }
 
-fn is_warm() -> bool {
-    fs::read_to_string(BATT_TEMP_PATH)
+fn check_throttled(currently_throttled: bool) -> bool {
+    let Some(t) = fs::read_to_string(BATT_TEMP_PATH)
         .ok()
         .and_then(|s| s.trim().parse::<i32>().ok())
-        .map(|t| t >= WARM_TEMP_DECIC)
-        .unwrap_or(false)
+    else {
+        return currently_throttled;
+    };
+    if t >= THROTTLE_STOP_TEMP_DECIC {
+        true
+    } else if t <= THROTTLE_RESUME_TEMP_DECIC {
+        false
+    } else {
+        currently_throttled
+    }
 }
 
 fn release_boost(has_gpu: bool, has_ddr: bool) {
@@ -103,8 +113,7 @@ fn release_boost(has_gpu: bool, has_ddr: bool) {
     }
 }
 
-fn apply_boost(has_gpu: bool, has_ddr: bool) -> bool {
-    let warm = is_warm();
+fn apply_boost(has_gpu: bool, has_ddr: bool, warm: bool) -> bool {
     let mut ok = false;
     if has_gpu {
         let gpu_opp = if warm { GPU_OPP_WARM } else { GPU_OPP_NORMAL };
@@ -156,10 +165,13 @@ fn run_loop() {
     };
 
     logging::info(&format!(
-        "mini_urcc: active on {desc} (gpu={has_gpu} OPP {GPU_OPP_NORMAL}/{GPU_OPP_WARM}, ddr={has_ddr} OPP {DDR_OPP_ACTIVE}, hold={HOLD_MS}ms)"
+        "mini_urcc: active on {desc} (gpu={has_gpu} OPP {GPU_OPP_NORMAL}/{GPU_OPP_WARM}, ddr={has_ddr} OPP {DDR_OPP_ACTIVE}, throttle>=45C/resume<=44C, hold={HOLD_TAP_MS}/{HOLD_FLING_MS}ms)"
     ));
 
     let mut boosted = false;
+    let mut boosted_warm = false;
+    let mut move_events: u32 = 0;
+    let mut last_temp_check = Instant::now();
     let mut deadline = Instant::now();
     let mut buf = [InputEvent {
         tv_sec: 0,
@@ -178,7 +190,7 @@ fn run_loop() {
                 boosted = false;
                 -1
             } else {
-                deadline.duration_since(now).as_millis().clamp(1, HOLD_MS as u128) as libc::c_int
+                deadline.duration_since(now).as_millis().clamp(1, HOLD_FLING_MS as u128) as libc::c_int
             }
         } else {
             -1 // Infinite kernel sleep: 0.00% idle CPU
@@ -210,6 +222,7 @@ fn run_loop() {
 
         if (pfd.revents & libc::POLLIN) != 0 {
             let mut saw_touch_activity = false;
+            let mut saw_finger_up = false;
             loop {
                 let n = unsafe {
                     libc::read(
@@ -223,25 +236,51 @@ fn run_loop() {
                 }
                 let count = (n as usize) / ev_size;
                 for ev in &buf[..count] {
-                    let active = (ev.ev_type == EV_KEY && ev.code == BTN_TOUCH && ev.value == 1)
-                        || (ev.ev_type == EV_ABS
-                            && (ev.code == ABS_MT_POSITION_X
-                                || ev.code == ABS_MT_POSITION_Y
-                                || (ev.code == ABS_MT_TRACKING_ID && ev.value >= 0)));
-                    if active {
-                        saw_touch_activity = true;
+                    if ev.ev_type == EV_KEY && ev.code == BTN_TOUCH {
+                        if ev.value == 1 {
+                            move_events = 0;
+                            saw_touch_activity = true;
+                        } else if ev.value == 0 {
+                            saw_finger_up = true;
+                        }
+                    } else if ev.ev_type == EV_ABS {
+                        if ev.code == ABS_MT_POSITION_X || ev.code == ABS_MT_POSITION_Y {
+                            move_events = move_events.saturating_add(1);
+                            saw_touch_activity = true;
+                        } else if ev.code == ABS_MT_TRACKING_ID && ev.value >= 0 {
+                            saw_touch_activity = true;
+                        }
                     }
                 }
             }
 
             if saw_touch_activity {
+                let now = Instant::now();
                 if !boosted {
-                    if apply_boost(has_gpu, has_ddr) {
+                    let warm = check_throttled(boosted_warm);
+                    last_temp_check = now;
+                    if apply_boost(has_gpu, has_ddr, warm) {
                         boosted = true;
+                        boosted_warm = warm;
+                    }
+                } else if now.duration_since(last_temp_check) >= Duration::from_secs(3) {
+                    let warm = check_throttled(boosted_warm);
+                    last_temp_check = now;
+                    if warm != boosted_warm {
+                        let _ = apply_boost(has_gpu, has_ddr, warm);
+                        boosted_warm = warm;
                     }
                 }
                 if boosted {
-                    deadline = Instant::now() + Duration::from_millis(HOLD_MS);
+                    let hold = if move_events >= 3 { HOLD_FLING_MS } else { HOLD_TAP_MS };
+                    deadline = now + Duration::from_millis(hold);
+                }
+            } else if saw_finger_up && boosted {
+                let now = Instant::now();
+                let hold = if move_events >= 3 { HOLD_FLING_MS } else { HOLD_TAP_MS };
+                let target = now + Duration::from_millis(hold);
+                if target < deadline {
+                    deadline = target;
                 }
             }
         }
