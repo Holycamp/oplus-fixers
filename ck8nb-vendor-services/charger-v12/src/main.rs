@@ -95,6 +95,12 @@ const PATH_MTK_CURRENT_CMD: &str = "/proc/mtk_battery_cmd/current_cmd";
 const PATH_THERMAL_THROTTLE: &str = "/sys/devices/platform/charger/Thermal_throttle";
 const PATH_TRAN_OTG_CTL: &str = "/sys/devices/platform/odm/odm:tran_battery/OTG_CTL";
 const PATH_TYPEC_POWER_ROLE: &str = "/sys/class/typec/port0/power_role";
+const PATH_TRAN_SET_CURRENT: &str = "/sys/devices/platform/odm/odm:tran_battery/tran_set_current";
+const PATH_TRAN_UI_SOC: &str = "/sys/class/power_supply/tran-auto-test/ui_soc";
+const PATH_TRAN_VBUS: &str = "/sys/class/power_supply/tran-auto-test/vbus";
+const PATH_TRAN_IBUS: &str = "/sys/class/power_supply/tran-auto-test/ibus";
+const PATH_TRAN_VTA: &str = "/sys/class/power_supply/tran-auto-test/vta_measure";
+const PATH_TRAN_ITA: &str = "/sys/class/power_supply/tran-auto-test/ita_measure";
 /// Safe full-speed thermal hysteresis in tenths of °C:
 /// - Below 45.0°C (and <95% SOC on wall charger): clears MTK thermal current_cmd ("0 0") and ColorOS throttles.
 /// - At >=45.0°C: hands full control back to MTK thermal_manager + ColorOS until temp cools to <=44.0°C.
@@ -141,6 +147,18 @@ fn sync_full_speed_charge_guard(online: bool, pc_online: bool, bypass: bool, tem
     if read_sysfs_i32(PATH_THERMAL_THROTTLE, 0) > 0 {
         let _ = write_sysfs_str(PATH_THERMAL_THROTTLE, "0");
     }
+    // Clear Transsion tran_set_current thermal cap (e.g. "1700000,2100000") below 45C / 95% SOC
+    if let Ok(raw) = fs::read_to_string(PATH_TRAN_SET_CURRENT) {
+        let first_ua = raw
+            .trim()
+            .split(',')
+            .next()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .unwrap_or(0);
+        if first_ua > 0 && first_ua < 5_500_000 {
+            let _ = write_sysfs_str(PATH_TRAN_SET_CURRENT, "6000000,3500000");
+        }
+    }
 }
 const PATH_CYCLE_COUNT: &str = "/sys/class/power_supply/battery/cycle_count";
 const PATH_CHARGE_FULL: &str = "/sys/class/power_supply/battery/charge_full";
@@ -152,6 +170,7 @@ static BYPASS_ACTIVE: AtomicBool = AtomicBool::new(false);
 #[derive(Clone, Copy)]
 struct ChgSnapshot {
     cap: i32,
+    soc_x100: i32,
     vol_mv: i32,
     temp: i32,
     cur_ma: i32,
@@ -330,7 +349,7 @@ fn read_snapshot_fresh() -> ChgSnapshot {
         0
     };
 
-    let ta_w = if online && !bypass {
+    let _ta_w = if online && !bypass {
         read_sysfs_i32(PATH_TA_POWER, 0)
             .max(read_sysfs_i32(PATH_ADAPTER_CAP, 0))
             .clamp(0, 100)
@@ -338,27 +357,38 @@ fn read_snapshot_fresh() -> ChgSnapshot {
         0
     };
 
-    // Prefer kernel tran-auto-test/ta_power (33W on wall charger, 2W on PC) so ColorOS decimal SOC (27.42%)
-    // and SuperVOOC badge work cleanly; fall back to live V*A only if ta_power is unavailable.
+    let tran_vbus_mv = if online { read_sysfs_i32(PATH_TRAN_VBUS, 0) } else { 0 };
+    let tran_ibus_ma = if online { read_sysfs_i32(PATH_TRAN_IBUS, 0).abs() } else { 0 };
+    let tran_vta_mv = if online { read_sysfs_i32(PATH_TRAN_VTA, 0) } else { 0 };
+    let tran_ita_ma = if online { read_sysfs_i32(PATH_TRAN_ITA, 0).abs() } else { 0 };
+
+    // Always compute real live measured wattage (never static ta_power adapter label).
     let live_watts = if !online || bypass {
         0
-    } else if ta_w > 0 {
-        ta_w
+    } else if tran_vbus_mv >= 3000 && tran_ibus_ma >= 50 {
+        (((tran_vbus_mv as i64 * tran_ibus_ma as i64) + 500_000) / 1_000_000) as i32
+    } else if tran_vta_mv >= 3000 && tran_ita_ma >= 50 {
+        (((tran_vta_mv as i64 * tran_ita_ma as i64) + 500_000) / 1_000_000) as i32
     } else if vbus_mv >= 3000 && ibus_ma >= 50 {
         (((vbus_mv as i64 * ibus_ma as i64) + 500_000) / 1_000_000) as i32
     } else if bat_chg_ma > 0 {
         (((vol_mv as i64 * bat_chg_ma as i64) + 500_000) / 1_000_000) as i32
     } else {
-        5
+        1
     }
     .clamp(0, 100);
 
+    // Real hardware 0.01% SOC from tran-auto-test/ui_soc (e.g. 5556 = 55.56%), falling back to cap*100.
+    let raw_ui_soc = read_sysfs_i32(PATH_TRAN_UI_SOC, -1);
+    let soc_x100 = if (100..=9999).contains(&raw_ui_soc) {
+        raw_ui_soc
+    } else {
+        (cap.clamp(0, 99) * 100).max(100)
+    };
+
     let is_pc_sdp = online && detect_pc_usb();
-    // SuperVOOC only on genuine fast charging (never on PC USB SDP/CDP, never trusting fast_chg_indicator).
-    let fast_chg = online
-        && !bypass
-        && !is_pc_sdp
-        && (ta_w >= 20 || vbus_mv >= 6500 || live_watts >= 15);
+    // Always enable ColorOS decimal ring on any charger (wall or PC USB) while showing real live wattage.
+    let fast_chg = online && !bypass;
 
     sync_full_speed_charge_guard(online, is_pc_sdp, bypass, temp, cap);
 
@@ -404,6 +434,7 @@ fn read_snapshot_fresh() -> ChgSnapshot {
 
     ChgSnapshot {
         cap,
+        soc_x100,
         vol_mv,
         temp,
         cur_ma,
@@ -463,6 +494,24 @@ fn set_bypass_state(enable: bool) {
     invalidate_cache();
 }
 
+fn read_otg_switch() -> bool {
+    read_sysfs_i32(PATH_TRAN_OTG_CTL, 0) > 0
+}
+
+fn read_otg_online() -> bool {
+    read_otg_switch()
+        || fs::read_to_string(PATH_TYPEC_POWER_ROLE)
+            .map(|v| v.contains("[source]"))
+            .unwrap_or(false)
+}
+
+fn set_otg_switch(enable: bool) {
+    let val = if enable { "1" } else { "0" };
+    let ok = write_sysfs_str(PATH_TRAN_OTG_CTL, val);
+    log_info(&format!("set_otg_switch({enable}) -> OTG_CTL={val} ok={ok}"));
+    invalidate_cache();
+}
+
 fn parse_enable_str(s: &str) -> bool {
     let trimmed = s.trim();
     if trimmed.contains("switch=0") {
@@ -500,7 +549,7 @@ fn build_ui_soc_decimal(s: &ChgSnapshot) -> String {
     if !s.online || s.bypass || s.cap >= 100 {
         return "0,0,0,0,0,0,0,0".to_string();
     }
-    let soc_x100 = (s.cap.clamp(0, 99) * 100).max(100);
+    let soc_x100 = s.soc_x100.clamp(100, 9999);
     let rate = if s.live_watts >= 25 {
         90
     } else if s.live_watts >= 15 {
@@ -527,13 +576,7 @@ fn build_json_update() -> String {
         0
     };
 
-    let otg_online = if read_sysfs_i32(PATH_TRAN_OTG_CTL, 0) > 0
-        || std::fs::read_to_string(PATH_TYPEC_POWER_ROLE).map(|v| v.contains("[source]")).unwrap_or(false)
-    {
-        1
-    } else {
-        0
-    };
+    let otg_online = if read_otg_online() { 1 } else { 0 };
     format!(
         "{{\"Update\":{{\"uiIconType\":{},\"uiPower\":{},\"cpaPower\":{},\"fastCharge\":{},\"isSupportSpeedCharge\":1,\"ppsCharging\":0,\"ppsChargePower\":0,\"bypassChgStatus\":{},\"notifyCode\":0,\"batteryRm\":{},\"batteryFcc\":{},\"chargeTimeRemaining\":{},\"otgOnline\":{},\"usbStatus\":0,\"shortCHwStatus\":0,\"shortIcOtpStatus\":0,\"bmsStatus\":0}}}}",
         icon, power, power, fast, bypass, rm, s.fcc_mah, rem_min, otg_online
@@ -545,7 +588,7 @@ fn build_soh_mesg() -> String {
     let rm = (s.cap * s.fcc_mah) / 100;
     let cc = rm * 1000;
 
-    let dec_val = if s.online && !s.bypass && s.cap < 100 { s.cap.clamp(0, 99) * 100 } else { 0 };
+    let dec_val = if s.online && !s.bypass && s.cap < 100 { s.soc_x100.clamp(100, 9999) } else { 0 };
     let dec_rate = if !s.online || s.bypass || s.cap >= 100 { 0 } else if s.live_watts >= 25 { 90 } else if s.live_watts >= 15 { 60 } else { 30 };
     format!(
         "soh={};fcc={};rm={};cc={};vol={};temp={};cur={};soc={};batt_auth=1;cycle={};qmax={};soc_decimal={};soc_decimal_rate={}",
@@ -735,6 +778,14 @@ impl rsbinder::Remotable for ChargerBinderService {
                 // getPsyInputCurrent() / getUsbInputCurrentNow() (real mA)
                 reply_ok_i32(reply, get_snapshot().input_ma)
             }
+            43 | 62 => {
+                // getPsyOtgOnline() / getWiredOtgOnline() -> 1 if OTG active
+                reply_ok_i32(reply, if read_otg_online() { 1 } else { 0 })
+            }
+            44 => {
+                // getPsyOtgSwitch() -> 1 if OTG_CTL enabled
+                reply_ok_i32(reply, if read_otg_switch() { 1 } else { 0 })
+            }
             45 => {
                 // getPsyPcPortOnline() -> 1 on PC USB SDP/CDP, 0 otherwise
                 reply_ok_i32(reply, if get_snapshot().pc_online { 1 } else { 0 })
@@ -764,6 +815,14 @@ impl rsbinder::Remotable for ChargerBinderService {
                         set_bypass_state(false);
                     }
                 }
+                reply_ok_i32(reply, 0)
+            }
+            91 => {
+                // setPsyOtgSwitch(String) -> writes 1/0 to Transsion OTG_CTL
+                let val: String = data.read().unwrap_or_default();
+                let enable = parse_enable_str(&val);
+                log_info(&format!("tx 91 setPsyOtgSwitch(val={val}) enable={enable}"));
+                set_otg_switch(enable);
                 reply_ok_i32(reply, 0)
             }
             127 => {
@@ -819,7 +878,7 @@ impl rsbinder::Remotable for ChargerBinderService {
 }
 
 fn main() {
-    log_info("OplusChargerV12 v12.18 (Real Watts + ColorOS17 8-Field CSV Decimal SOC + 45C/95% MTK Full-Speed Guard + Safe Bypass) starting");
+    log_info("OplusChargerV12 v12.19 (Live V*I Watts + Hardware ui_soc Decimals Always-On + tran_set_current 33W Guard + OTG_CTL tx43/44/62/91) starting");
     for &p in BYPASS_PATHS {
         let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o666));
     }

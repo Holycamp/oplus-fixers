@@ -250,6 +250,7 @@ impl ISession for FaceSession {
                 }
                 match analyze_frame(frame, true) {
                     DetectResult::Good(emb, live) => {
+                        // Duplicate-face guard: reject enrolling a face that already matches a saved template
                         let mut dup_match: Option<(i32, f32)> = None;
                         for (eid, stored_list) in existing_cb.iter() {
                             for stored in stored_list {
@@ -267,7 +268,9 @@ impl ISession for FaceSession {
                             let hits = dup_hits_cb.fetch_add(1, Ordering::SeqCst) + 1;
                             *ls = now;
                             drop(ls);
-                            log_info(&format!("enroll duplicate hit {hits}/2 against face_id={eid} (sim={sim:.3} >= {dup_thresh:.2})"));
+                            log_info(&format!(
+                                "enroll duplicate hit {hits}/2 against face_id={eid} (sim={sim:.3} >= {dup_thresh:.2})"
+                            ));
                             if hits >= 2 {
                                 done_cb.store(true, Ordering::SeqCst);
                                 stop_cb.store(true, Ordering::SeqCst);

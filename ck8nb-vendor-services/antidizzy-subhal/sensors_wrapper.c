@@ -1,5 +1,5 @@
 /*
- * CK8nB Motion Assist + Adaptive Tone Pure-C Sensor HAL 1.0 Wrapper (v2.2)
+ * CK8nB Motion Assist + Adaptive Tone + Shake-to-Launch Pure-C Sensor HAL 1.0 Wrapper (v2.3)
  *
  * Wraps stock /vendor/lib64/hw/sensors.mt6893.real.so via standard C HMI
  * (struct sensors_module_t) with zero C++/HIDL/VNDK ABI coupling.
@@ -44,13 +44,15 @@
 #define SENSOR_TYPE_LIGHT           5
 #define META_DATA_FLUSH_COMPLETE    1
 
+#define SENSOR_FLAG_WAKE_UP         (1U << 0)
 #define SENSOR_FLAG_CONTINUOUS_MODE (0U << 1)
 #define SENSOR_FLAG_ON_CHANGE_MODE  (1U << 1)
 
-/* ColorOS 17 virtual sensor types (decoded from oplus-services.jar) */
+/* ColorOS 17 virtual sensor types (decoded from oplus-services.jar & OplusGestureUI.apk) */
 #define SENSOR_TYPE_CAR_SCENE       33171091 /* 0x01fa2693 */
 #define SENSOR_TYPE_CAR_MOTION      33171092 /* 0x01fa2694 */
 #define SENSOR_TYPE_CCT             33171001 /* 0x01fa2639 */
+#define SENSOR_TYPE_SHAKING         33171085 /* 0x01fa268d */
 
 #define REAL_SENSORS_SO_PATH        "/vendor/lib64/hw/sensors.mt6893.real.so"
 
@@ -173,6 +175,7 @@ static int g_light_handle = -1;
 static int g_car_scene_handle  = 0x7F01;
 static int g_car_motion_handle = 0x7F02;
 static int g_cct_handle        = 0x7F03;
+static int g_shaking_handle    = 0x7F04;
 
 typedef struct wrapper_poll_device {
     sensors_poll_device_1_t dev;
@@ -187,12 +190,14 @@ typedef struct wrapper_poll_device {
     bool car_scene_active;
     bool car_motion_active;
     bool cct_active;
+    bool shaking_active;
 
     bool pending_scene_emit;
     bool pending_cct_emit;
     int pending_flush_scene;
     int pending_flush_motion;
     int pending_flush_cct;
+    int pending_flush_shaking;
 
     /* AntiDizzy filter state */
     bool grav_init;
@@ -208,6 +213,14 @@ typedef struct wrapper_poll_device {
     float last_emitted_cct;
     float last_emitted_lux;
     int64_t last_cct_ns;
+
+    /* Shake-to-Launch (33171085) double-chop accelerometer state */
+    bool s_grav_init;
+    float s_gx, s_gy, s_gz;
+    bool shake_in_peak;
+    int shake_peak_count;
+    int64_t shake_last_peak_ns;
+    int64_t shake_last_fire_ns;
 } wrapper_poll_device_t;
 
 static int64_t now_boottime_ns(void) {
@@ -309,8 +322,9 @@ static int wrap_get_sensors_list(struct sensors_module_t* module,
     g_car_scene_handle  = (max_handle < 0x7000) ? (max_handle + 100) : (max_handle + 1);
     g_car_motion_handle = g_car_scene_handle + 1;
     g_cct_handle        = g_car_motion_handle + 1;
+    g_shaking_handle    = g_cct_handle + 1;
 
-    g_merged_list = (struct sensor_t*)calloc((size_t)(real_count + 3), sizeof(struct sensor_t));
+    g_merged_list = (struct sensor_t*)calloc((size_t)(real_count + 4), sizeof(struct sensor_t));
     if (!g_merged_list) {
         pthread_mutex_unlock(&g_lock);
         *list = real_list;
@@ -367,9 +381,25 @@ static int wrap_get_sensors_list(struct sensors_module_t* module,
     s_cct->requiredPermission = "";
     s_cct->flags              = SENSOR_FLAG_ON_CHANGE_MODE;
 
-    g_merged_count = real_count + 3;
-    LOGI("Merged sensors: real=%d + 3 virtual (scene=%d, motion=%d, cct=%d; accel=%d, gyro=%d, light=%d)",
-         real_count, g_car_scene_handle, g_car_motion_handle, g_cct_handle,
+    /* Virtual Sensor 4: OPLUS Shaking (33171085) for Shake to Launch */
+    struct sensor_t* s_shake = &g_merged_list[real_count + 3];
+    s_shake->name               = "OPLUS Shaking (CK8nB)";
+    s_shake->vendor             = "OPLUS";
+    s_shake->version            = 1;
+    s_shake->handle             = g_shaking_handle;
+    s_shake->type               = SENSOR_TYPE_SHAKING;
+    s_shake->maxRange           = 10.0f;
+    s_shake->resolution         = 1.0f;
+    s_shake->power              = 0.2f;
+    s_shake->minDelay           = 0;
+    s_shake->maxDelay           = 0;
+    s_shake->stringType         = "oplus.sensor.shaking";
+    s_shake->requiredPermission = "";
+    s_shake->flags              = SENSOR_FLAG_ON_CHANGE_MODE | SENSOR_FLAG_WAKE_UP;
+
+    g_merged_count = real_count + 4;
+    LOGI("Merged sensors: real=%d + 4 virtual (scene=%d, motion=%d, cct=%d, shaking=%d; accel=%d, gyro=%d, light=%d)",
+         real_count, g_car_scene_handle, g_car_motion_handle, g_cct_handle, g_shaking_handle,
          g_accel_handle, g_gyro_handle, g_light_handle);
 
     *list = g_merged_list;
@@ -391,10 +421,11 @@ static int wrap_set_operation_mode(unsigned int mode) {
 static void sync_hw_sensors_locked(wrapper_poll_device_t* w) {
     if (!w->real_dev || !w->real_dev->activate) return;
     bool need_imu = w->car_scene_active || w->car_motion_active;
+    bool need_accel = need_imu || w->shaking_active;
 
     if (g_accel_handle >= 0) {
-        bool want = w->fw_accel_active || need_imu;
-        if (want && need_imu && !w->fw_accel_active && w->real_dev->batch) {
+        bool want = w->fw_accel_active || need_accel;
+        if (want && need_accel && !w->fw_accel_active && w->real_dev->batch) {
             w->real_dev->batch(w->real_dev, g_accel_handle, 0, 20000000LL, 0);
         }
         w->real_dev->activate(w->real_dev, g_accel_handle, want ? 1 : 0);
@@ -456,9 +487,23 @@ static int wrap_activate(sensors_poll_device_1_t* dev, int sensor_handle, int en
         return 0;
     }
 
+    if (sensor_handle == g_shaking_handle) {
+        w->shaking_active = (enabled != 0);
+        if (w->shaking_active) {
+            w->s_grav_init = false;
+            w->shake_in_peak = false;
+            w->shake_peak_count = 0;
+            w->shake_last_peak_ns = 0;
+        }
+        sync_hw_sensors_locked(w);
+        LOGI("activate(shaking=%d) -> %d", sensor_handle, enabled);
+        pthread_mutex_unlock(&g_lock);
+        return 0;
+    }
+
     if (sensor_handle == g_accel_handle) {
         w->fw_accel_active = (enabled != 0);
-        if (!enabled && (w->car_scene_active || w->car_motion_active)) {
+        if (!enabled && (w->car_scene_active || w->car_motion_active || w->shaking_active)) {
             pthread_mutex_unlock(&g_lock);
             return 0;
         }
@@ -482,7 +527,7 @@ static int wrap_activate(sensors_poll_device_1_t* dev, int sensor_handle, int en
 
 static int wrap_setDelay(sensors_poll_device_1_t* dev, int sensor_handle, int64_t ns) {
     wrapper_poll_device_t* w = (wrapper_poll_device_t*)dev;
-    if (sensor_handle == g_car_scene_handle || sensor_handle == g_cct_handle) return 0;
+    if (sensor_handle == g_car_scene_handle || sensor_handle == g_cct_handle || sensor_handle == g_shaking_handle) return 0;
     if (sensor_handle == g_car_motion_handle) {
         pthread_mutex_lock(&g_lock);
         w->motion_period_ns = (ns < 18000000LL) ? 18000000LL : ns;
@@ -498,7 +543,7 @@ static int wrap_setDelay(sensors_poll_device_1_t* dev, int sensor_handle, int64_
 static int wrap_batch(sensors_poll_device_1_t* dev, int sensor_handle, int flags,
                       int64_t sampling_period_ns, int64_t max_report_latency_ns) {
     wrapper_poll_device_t* w = (wrapper_poll_device_t*)dev;
-    if (sensor_handle == g_car_scene_handle || sensor_handle == g_cct_handle) return 0;
+    if (sensor_handle == g_car_scene_handle || sensor_handle == g_cct_handle || sensor_handle == g_shaking_handle) return 0;
     if (sensor_handle == g_car_motion_handle) {
         pthread_mutex_lock(&g_lock);
         w->motion_period_ns = (sampling_period_ns < 18000000LL) ? 18000000LL : sampling_period_ns;
@@ -532,6 +577,12 @@ static int wrap_flush(sensors_poll_device_1_t* dev, int sensor_handle) {
         pthread_mutex_unlock(&g_lock);
         return 0;
     }
+    if (sensor_handle == g_shaking_handle) {
+        pthread_mutex_lock(&g_lock);
+        w->pending_flush_shaking++;
+        pthread_mutex_unlock(&g_lock);
+        return 0;
+    }
     if (w->real_dev->flush) {
         return w->real_dev->flush(w->real_dev, sensor_handle);
     }
@@ -562,7 +613,8 @@ static int wrap_config_direct_report(sensors_poll_device_1_t* dev, int sensor_ha
     wrapper_poll_device_t* w = (wrapper_poll_device_t*)dev;
     if (sensor_handle == g_car_scene_handle ||
         sensor_handle == g_car_motion_handle ||
-        sensor_handle == g_cct_handle) {
+        sensor_handle == g_cct_handle ||
+        sensor_handle == g_shaking_handle) {
         return -EINVAL;
     }
     if (w->real_dev->config_direct_report) {
@@ -586,7 +638,7 @@ static int wrap_poll(sensors_poll_device_1_t* dev, sensors_event_t* data, int co
     if (count <= 0 || !data) return -EINVAL;
 
     /* Reserve tail slots for synthesized virtual events when buffer allows */
-    int reserve = (count >= 6) ? 3 : ((count >= 4) ? 2 : 0);
+    int reserve = (count >= 8) ? 4 : ((count >= 6) ? 3 : ((count >= 4) ? 2 : 0));
     int n = w->real_dev->poll(w->real_dev, data, count - reserve);
     if (n < 0) return n;
 
@@ -611,9 +663,9 @@ static int wrap_poll(sensors_poll_device_1_t* dev, sensors_event_t* data, int co
     }
 
     bool active = w->car_scene_active || w->car_motion_active || w->cct_active ||
-                  w->pending_scene_emit || w->pending_cct_emit ||
+                  w->shaking_active || w->pending_scene_emit || w->pending_cct_emit ||
                   w->pending_flush_scene > 0 || w->pending_flush_motion > 0 ||
-                  w->pending_flush_cct > 0;
+                  w->pending_flush_cct > 0 || w->pending_flush_shaking > 0;
     if (!active) {
         pthread_mutex_unlock(&g_lock);
         return n;
@@ -633,6 +685,10 @@ static int wrap_poll(sensors_poll_device_1_t* dev, sensors_event_t* data, int co
     while (w->pending_flush_cct > 0 && out < count) {
         emit_flush_event(&data[out++], g_cct_handle);
         w->pending_flush_cct--;
+    }
+    while (w->pending_flush_shaking > 0 && out < count) {
+        emit_flush_event(&data[out++], g_shaking_handle);
+        w->pending_flush_shaking--;
     }
 
     /* 2. Emit CAR_SCENE (33171091) immediately on activation */
@@ -741,6 +797,60 @@ static int wrap_poll(sensors_poll_device_1_t* dev, sensors_event_t* data, int co
         }
     }
 
+    /* 6. Double-chop / double-shake detector for SHAKING (33171085) */
+    if (w->shaking_active && out < count) {
+        for (int i = 0; i < n && out < count; i++) {
+            if (data[i].type != SENSOR_TYPE_ACCELEROMETER) continue;
+            float ax = data[i].data[0];
+            float ay = data[i].data[1];
+            float az = data[i].data[2];
+            int64_t ts = (data[i].timestamp > 0) ? data[i].timestamp : now_boottime_ns();
+
+            if (!w->s_grav_init) {
+                w->s_gx = ax; w->s_gy = ay; w->s_gz = az;
+                w->s_grav_init = true;
+                continue;
+            }
+            const float alpha = 0.85f;
+            w->s_gx = alpha * w->s_gx + (1.0f - alpha) * ax;
+            w->s_gy = alpha * w->s_gy + (1.0f - alpha) * ay;
+            w->s_gz = alpha * w->s_gz + (1.0f - alpha) * az;
+
+            float lx = ax - w->s_gx;
+            float ly = ay - w->s_gy;
+            float lz = az - w->s_gz;
+            float lin = sqrtf(lx * lx + ly * ly + lz * lz);
+
+            if (!w->shake_in_peak && lin >= 18.0f) {
+                w->shake_in_peak = true;
+                if (w->shake_last_fire_ns == 0 || (ts - w->shake_last_fire_ns) >= 1200000000LL) {
+                    if (w->shake_peak_count == 0 || (ts - w->shake_last_peak_ns) > 650000000LL) {
+                        w->shake_peak_count = 1;
+                        w->shake_last_peak_ns = ts;
+                    } else if ((ts - w->shake_last_peak_ns) >= 120000000LL) {
+                        w->shake_peak_count++;
+                        w->shake_last_peak_ns = ts;
+                    }
+                    if (w->shake_peak_count >= 2) {
+                        sensors_event_t* ev = &data[out++];
+                        memset(ev, 0, sizeof(*ev));
+                        ev->version   = (int32_t)sizeof(sensors_event_t);
+                        ev->sensor    = g_shaking_handle;
+                        ev->type      = SENSOR_TYPE_SHAKING;
+                        ev->timestamp = ts;
+                        ev->data[0]   = 1.0f;
+                        ev->data[1]   = 1.0f;
+                        w->shake_last_fire_ns = ts;
+                        w->shake_peak_count   = 0;
+                        LOGI("ShakeQuickLaunch (33171085) fired (lin=%.1f)", lin);
+                    }
+                }
+            } else if (w->shake_in_peak && lin < 10.0f) {
+                w->shake_in_peak = false;
+            }
+        }
+    }
+
     pthread_mutex_unlock(&g_lock);
     return out;
 }
@@ -792,7 +902,7 @@ static int wrap_open(const struct hw_module_t* module, const char* id,
     w->dev.config_direct_report    = wrap_config_direct_report;
 
     *device = &w->dev.common;
-    LOGI("Opened wrapped sensors device v2.2 (version=0x%x)", real_hw_dev->version);
+    LOGI("Opened wrapped sensors device v2.3 (version=0x%x)", real_hw_dev->version);
     return 0;
 }
 
