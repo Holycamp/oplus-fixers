@@ -644,7 +644,8 @@ fn build_json_update() -> String {
     let bypass = if s.bypass { 1 } else { 0 };
     let icon = s.chg_tier;
     let power = if s.online && !s.bypass { s.live_watts } else { 0 };
-    let fast = if s.fast_chg { 1 } else { 0 };
+    // Always enable decimal ring while plugged in & charging (uiIconType still enforces 3-tier Normal/VOOC/SuperVOOC)
+    let fast = if s.online && !s.bypass { 1 } else { 0 };
     let rem_min = if s.online && !s.bypass && s.cap < 100 {
         let base_min = if s.fast_chg { 55 } else { 110 };
         (((100 - s.cap).max(1) * base_min) / 100).max(1)
@@ -680,7 +681,7 @@ fn build_exchange_mesg() -> String {
         1 => 1,
         _ => 0,
     };
-    let vooc_ing = if s.fast_chg { 1 } else { 0 };
+    let vooc_ing = if s.online && !s.bypass { 1 } else { 0 };
     let pps_ing = 0;
     let pps_pwr = 0;
     let usb_in = s.input_ma;
@@ -803,9 +804,9 @@ impl rsbinder::Remotable for ChargerBinderService {
                 reply_ok_i32(reply, 0)
             }
             11 | 24 => {
-                // getBattVoocChgIng() / getFastCharge() -> 1 while charging from any source
+                // getBattVoocChgIng() / getFastCharge() -> 1 while charging from any source (keeps decimals alive on Slow/PC USB)
                 let s = get_snapshot();
-                reply_ok_i32(reply, if s.fast_chg { 1 } else { 0 })
+                reply_ok_i32(reply, if s.online && !s.bypass { 1 } else { 0 })
             }
             9 | 32 | 36 | 37 => {
                 // getBattShortIcOtpStatus / getPsyBatteryNotify / getPsyBatteryShortFeature / getPsyBatteryShortStatus
@@ -963,7 +964,7 @@ impl rsbinder::Remotable for ChargerBinderService {
 }
 
 fn main() {
-    log_info("OplusChargerV12 v12.23 (3-Tier <20W Normal / 20-32W VOOC / >=33W SuperVOOC + Always-On Watts/Decimals + 33W Thermal Guard + OTG Fix) starting");
+    log_info("OplusChargerV12 v12.24 (3-Tier <20W Normal / 20-32W VOOC / >=33W SuperVOOC + Always-On Watts/Decimals + 33W Thermal Guard + OTG Fix) starting");
     for &p in BYPASS_PATHS {
         let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o666));
     }

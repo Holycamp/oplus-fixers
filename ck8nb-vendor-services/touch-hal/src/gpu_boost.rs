@@ -31,6 +31,7 @@ const THROTTLE_STOP_TEMP_DECIC: i32 = 450;   // >= 45.0 C throttle
 const THROTTLE_RESUME_TEMP_DECIC: i32 = 440; // <= 44.0 C resume full speed
 const HOLD_TAP_MS: u64 = 350;                // Short tap/typing ripple (saves battery & temp)
 const HOLD_FLING_MS: u64 = 800;              // 120 Hz swipe/fling/blur deceleration tail
+const REASSERT_MS: u64 = 100;                // Re-assert every 100ms while active (beats libPowerHal reset to 32)
 
 const EV_KEY: u16 = 0x01;
 const EV_ABS: u16 = 0x03;
@@ -172,6 +173,7 @@ fn run_loop() {
     let mut boosted_warm = false;
     let mut move_events: u32 = 0;
     let mut last_temp_check = Instant::now();
+    let mut last_apply = Instant::now();
     let mut deadline = Instant::now();
     let mut buf = [InputEvent {
         tv_sec: 0,
@@ -190,7 +192,12 @@ fn run_loop() {
                 boosted = false;
                 -1
             } else {
-                deadline.duration_since(now).as_millis().clamp(1, HOLD_FLING_MS as u128) as libc::c_int
+                if now.duration_since(last_apply) >= Duration::from_millis(REASSERT_MS) {
+                    let _ = apply_boost(has_gpu, has_ddr, boosted_warm);
+                    last_apply = now;
+                }
+                let rem = deadline.duration_since(now).as_millis();
+                rem.min(REASSERT_MS as u128).clamp(1, HOLD_FLING_MS as u128) as libc::c_int
             }
         } else {
             -1 // Infinite kernel sleep: 0.00% idle CPU
@@ -214,8 +221,14 @@ fn run_loop() {
 
         if rc == 0 {
             if boosted {
-                release_boost(has_gpu, has_ddr);
-                boosted = false;
+                let now = Instant::now();
+                if now >= deadline {
+                    release_boost(has_gpu, has_ddr);
+                    boosted = false;
+                } else if now.duration_since(last_apply) >= Duration::from_millis(REASSERT_MS) {
+                    let _ = apply_boost(has_gpu, has_ddr, boosted_warm);
+                    last_apply = now;
+                }
             }
             continue;
         }
@@ -262,13 +275,16 @@ fn run_loop() {
                     if apply_boost(has_gpu, has_ddr, warm) {
                         boosted = true;
                         boosted_warm = warm;
+                        last_apply = now;
                     }
-                } else if now.duration_since(last_temp_check) >= Duration::from_secs(3) {
-                    let warm = check_throttled(boosted_warm);
-                    last_temp_check = now;
-                    if warm != boosted_warm {
-                        let _ = apply_boost(has_gpu, has_ddr, warm);
-                        boosted_warm = warm;
+                } else {
+                    if now.duration_since(last_temp_check) >= Duration::from_secs(3) {
+                        boosted_warm = check_throttled(boosted_warm);
+                        last_temp_check = now;
+                    }
+                    if now.duration_since(last_apply) >= Duration::from_millis(REASSERT_MS) {
+                        let _ = apply_boost(has_gpu, has_ddr, boosted_warm);
+                        last_apply = now;
                     }
                 }
                 if boosted {
