@@ -1,5 +1,5 @@
 /*
- * CK8nB Motion Assist + Adaptive Tone + Shake-to-Launch Pure-C Sensor HAL 1.0 Wrapper (v2.3)
+ * CK8nB Motion Assist + Adaptive Tone + Shake-to-Launch Pure-C Sensor HAL 1.0 Wrapper (v2.4)
  *
  * Wraps stock /vendor/lib64/hw/sensors.mt6893.real.so via standard C HMI
  * (struct sensors_module_t) with zero C++/HIDL/VNDK ABI coupling.
@@ -821,13 +821,17 @@ static int wrap_poll(sensors_poll_device_1_t* dev, sensors_event_t* data, int co
             float lz = az - w->s_gz;
             float lin = sqrtf(lx * lx + ly * ly + lz * lz);
 
-            if (!w->shake_in_peak && lin >= 18.0f) {
+            /* True 2-shake (double-chop) detector:
+             * A single shake produces accel+decel peaks within <250 ms; requiring a >=260 ms
+             * inter-chop refractory gap (up to 750 ms) with >=22.0 m/s^2 threshold ensures
+             * 1 shake NEVER triggers, while 2 distinct chops fire reliably with 1.8 s cooldown. */
+            if (!w->shake_in_peak && lin >= 22.0f) {
                 w->shake_in_peak = true;
-                if (w->shake_last_fire_ns == 0 || (ts - w->shake_last_fire_ns) >= 1200000000LL) {
-                    if (w->shake_peak_count == 0 || (ts - w->shake_last_peak_ns) > 650000000LL) {
+                if (w->shake_last_fire_ns == 0 || (ts - w->shake_last_fire_ns) >= 1800000000LL) {
+                    if (w->shake_peak_count == 0 || (ts - w->shake_last_peak_ns) > 750000000LL) {
                         w->shake_peak_count = 1;
                         w->shake_last_peak_ns = ts;
-                    } else if ((ts - w->shake_last_peak_ns) >= 120000000LL) {
+                    } else if ((ts - w->shake_last_peak_ns) >= 260000000LL) {
                         w->shake_peak_count++;
                         w->shake_last_peak_ns = ts;
                     }
@@ -842,10 +846,10 @@ static int wrap_poll(sensors_poll_device_1_t* dev, sensors_event_t* data, int co
                         ev->data[1]   = 1.0f;
                         w->shake_last_fire_ns = ts;
                         w->shake_peak_count   = 0;
-                        LOGI("ShakeQuickLaunch (33171085) fired (lin=%.1f)", lin);
+                        LOGI("ShakeQuickLaunch (33171085) fired (double-chop lin=%.1f)", lin);
                     }
                 }
-            } else if (w->shake_in_peak && lin < 10.0f) {
+            } else if (w->shake_in_peak && lin < 9.0f) {
                 w->shake_in_peak = false;
             }
         }
@@ -902,7 +906,7 @@ static int wrap_open(const struct hw_module_t* module, const char* id,
     w->dev.config_direct_report    = wrap_config_direct_report;
 
     *device = &w->dev.common;
-    LOGI("Opened wrapped sensors device v2.3 (version=0x%x)", real_hw_dev->version);
+    LOGI("Opened wrapped sensors device v2.4 (version=0x%x)", real_hw_dev->version);
     return 0;
 }
 
