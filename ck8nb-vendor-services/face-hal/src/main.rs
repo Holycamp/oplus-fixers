@@ -222,12 +222,17 @@ impl ISession for FaceSession {
         let cb = self.cb.clone();
         let user_id = self.user_id;
 
+        let existing_faces = Arc::new(load_all_faces(user_id));
+        let dup_thresh = match_threshold(user_id);
+        let dup_hits = Arc::new(AtomicU32::new(0));
         let samples: Arc<Mutex<Vec<[f32; EMBED_DIM]>>> = Arc::new(Mutex::new(Vec::new()));
         let last_sample = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
         let last_hint = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
         let done = Arc::new(AtomicBool::new(false));
 
         let cam_res = open_camera_with_retry(previewSurface, stop.clone(), || {
+            let existing_cb = existing_faces.clone();
+            let dup_hits_cb = dup_hits.clone();
             let samples_cb = samples.clone();
             let last_sample_cb = last_sample.clone();
             let last_hint_cb = last_hint.clone();
@@ -245,9 +250,56 @@ impl ISession for FaceSession {
                 }
                 match analyze_frame(frame, true) {
                     DetectResult::Good(emb, live) => {
+                        let mut dup_match: Option<(i32, f32)> = None;
+                        for (eid, stored_list) in existing_cb.iter() {
+                            for stored in stored_list {
+                                let sim = cosine_similarity(&emb, stored);
+                                if sim >= dup_thresh {
+                                    dup_match = Some((*eid, sim));
+                                    break;
+                                }
+                            }
+                            if dup_match.is_some() {
+                                break;
+                            }
+                        }
+                        if let Some((eid, sim)) = dup_match {
+                            let hits = dup_hits_cb.fetch_add(1, Ordering::SeqCst) + 1;
+                            *ls = now;
+                            drop(ls);
+                            log_info(&format!("enroll duplicate hit {hits}/2 against face_id={eid} (sim={sim:.3} >= {dup_thresh:.2})"));
+                            if hits >= 2 {
+                                done_cb.store(true, Ordering::SeqCst);
+                                stop_cb.store(true, Ordering::SeqCst);
+                                let _ = cb_frame.onError(FaceError::UNABLE_TO_PROCESS, 0);
+                            } else {
+                                let _ = cb_frame.onEnrollmentFrame(&make_enroll_frame(AcquiredInfo::FACE_OBSCURED));
+                            }
+                            return;
+                        }
+                        dup_hits_cb.store(0, Ordering::SeqCst);
+
+                        let since_last = now.duration_since(*ls);
+                        let mut vec = samples_cb.lock().unwrap();
+                        if let Some(first) = vec.first() {
+                            let sim_first = cosine_similarity(&emb, first);
+                            if sim_first < 0.45 {
+                                *ls = now;
+                                drop(ls);
+                                log_info(&format!("enroll rejected inconsistent face frame (sim_first={sim_first:.3})"));
+                                let _ = cb_frame.onEnrollmentFrame(&make_enroll_frame(AcquiredInfo::FACE_OBSCURED));
+                                return;
+                            }
+                        }
+                        if let Some(prev) = vec.last() {
+                            let sim_prev = cosine_similarity(&emb, prev);
+                            if sim_prev >= 0.985 && since_last < Duration::from_millis(1200) {
+                                drop(ls);
+                                return;
+                            }
+                        }
                         *ls = now;
                         drop(ls);
-                        let mut vec = samples_cb.lock().unwrap();
                         if vec.len() < ENROLL_SAMPLES {
                             vec.push(emb);
                             let count = vec.len();
@@ -600,7 +652,7 @@ impl IFace for FaceHal {
 }
 
 fn main() {
-    log_info("FaceHal v0.4.2 starting (SFace + MiniFASNetV2, MAX_FACES=5, TIMEOUT-clean)");
+    log_info("FaceHal v0.4.3 starting (SFace + MiniFASNetV2, MAX_FACES=5, TIMEOUT-clean, DupGuard)");
     std::thread::spawn(|| {
         let _ = init_neural_models();
     });

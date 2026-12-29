@@ -93,6 +93,8 @@ const PATH_INPUT_SUSPEND: &str = "/sys/class/power_supply/battery/input_suspend"
 const PATH_TRAN_AICHG_DISABLE: &str = "/sys/devices/platform/charger/tran_aichg_disable_charger";
 const PATH_MTK_CURRENT_CMD: &str = "/proc/mtk_battery_cmd/current_cmd";
 const PATH_THERMAL_THROTTLE: &str = "/sys/devices/platform/charger/Thermal_throttle";
+const PATH_TRAN_OTG_CTL: &str = "/sys/devices/platform/odm/odm:tran_battery/OTG_CTL";
+const PATH_TYPEC_POWER_ROLE: &str = "/sys/class/typec/port0/power_role";
 /// Safe full-speed thermal hysteresis in tenths of °C:
 /// - Below 45.0°C (and <95% SOC on wall charger): clears MTK thermal current_cmd ("0 0") and ColorOS throttles.
 /// - At >=45.0°C: hands full control back to MTK thermal_manager + ColorOS until temp cools to <=44.0°C.
@@ -508,7 +510,7 @@ fn build_ui_soc_decimal(s: &ChgSnapshot) -> String {
     } else {
         15
     };
-    format!("{soc_x100},{rate},0,0,0,0,0,0")
+    format!("{rate},{soc_x100},0,0,0,0,0,0")
 }
 
 fn build_json_update() -> String {
@@ -525,9 +527,16 @@ fn build_json_update() -> String {
         0
     };
 
+    let otg_online = if read_sysfs_i32(PATH_TRAN_OTG_CTL, 0) > 0
+        || std::fs::read_to_string(PATH_TYPEC_POWER_ROLE).map(|v| v.contains("[source]")).unwrap_or(false)
+    {
+        1
+    } else {
+        0
+    };
     format!(
-        "{{\"Update\":{{\"uiIconType\":{},\"uiPower\":{},\"cpaPower\":{},\"fastCharge\":{},\"isSupportSpeedCharge\":1,\"ppsCharging\":0,\"ppsChargePower\":0,\"bypassChgStatus\":{},\"notifyCode\":0,\"batteryRm\":{},\"batteryFcc\":{},\"chargeTimeRemaining\":{},\"otgOnline\":0,\"usbStatus\":0,\"shortCHwStatus\":0,\"shortIcOtpStatus\":0,\"bmsStatus\":0}}}}",
-        icon, power, power, fast, bypass, rm, s.fcc_mah, rem_min
+        "{{\"Update\":{{\"uiIconType\":{},\"uiPower\":{},\"cpaPower\":{},\"fastCharge\":{},\"isSupportSpeedCharge\":1,\"ppsCharging\":0,\"ppsChargePower\":0,\"bypassChgStatus\":{},\"notifyCode\":0,\"batteryRm\":{},\"batteryFcc\":{},\"chargeTimeRemaining\":{},\"otgOnline\":{},\"usbStatus\":0,\"shortCHwStatus\":0,\"shortIcOtpStatus\":0,\"bmsStatus\":0}}}}",
+        icon, power, power, fast, bypass, rm, s.fcc_mah, rem_min, otg_online
     )
 }
 
@@ -810,7 +819,7 @@ impl rsbinder::Remotable for ChargerBinderService {
 }
 
 fn main() {
-    log_info("OplusChargerV12 v12.17 (Real Watts + ColorOS17 8-Field CSV Decimal SOC + 45C/95% MTK Full-Speed Guard + Safe Bypass) starting");
+    log_info("OplusChargerV12 v12.18 (Real Watts + ColorOS17 8-Field CSV Decimal SOC + 45C/95% MTK Full-Speed Guard + Safe Bypass) starting");
     for &p in BYPASS_PATHS {
         let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o666));
     }
