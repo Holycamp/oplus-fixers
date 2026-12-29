@@ -4,6 +4,7 @@
 //   in addition to `flag=1` (Double-Tap), `flag=2` (Gesture Info), `flag=21` (Gesture Mask), `flag=85`.
 // - Full gesture table programmed once at boot; lightweight `al1` + `cc1` + `fp1` poke on AOD entry.
 mod bindings;
+mod gpu_boost;
 mod logging;
 
 use rsbinder::{hub, BinderResult, Interface, ProcessState, Strong};
@@ -283,6 +284,7 @@ fn main() {
         std::process::exit(1);
     }
     init_all_gestures();
+    gpu_boost::spawn();
     ProcessState::start_thread_pool();
     let binder = BnOplusTouch::new_binder(TouchHal);
     match hub::add_service(SERVICE_NAME, binder.as_binder()) {

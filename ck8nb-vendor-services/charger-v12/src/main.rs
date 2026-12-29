@@ -148,17 +148,24 @@ fn sync_full_speed_charge_guard(online: bool, pc_online: bool, bypass: bool, tem
     if read_sysfs_i32(PATH_THERMAL_THROTTLE, 0) > 0 {
         let _ = write_sysfs_str(PATH_THERMAL_THROTTLE, "0");
     }
-    // Clear Transsion tran_set_current thermal cap (e.g. "1700000,2100000") below 45C / 95% SOC
-    if let Ok(raw) = fs::read_to_string(PATH_TRAN_SET_CURRENT) {
-        let first_ua = raw
-            .trim()
-            .split(',')
-            .next()
-            .and_then(|v| v.trim().parse::<i32>().ok())
-            .unwrap_or(0);
-        if first_ua > 0 && first_ua < 5_500_000 {
-            let ok = write_sysfs_str(PATH_TRAN_SET_CURRENT, "6000000,6000000");
-            log_info(&format!("tran_set_current lift ({first_ua} -> 6000000,6000000) ok={ok}"));
+    // Clear Transsion tran_set_current thermal cap (e.g. "1700000,2100000") below 45C / 95% SOC;
+    // disable further writes if kernel rejects with EINVAL so logcat stays silent.
+    static TRAN_CURRENT_WRITABLE: AtomicBool = AtomicBool::new(true);
+    if TRAN_CURRENT_WRITABLE.load(Ordering::Relaxed) {
+        if let Ok(raw) = fs::read_to_string(PATH_TRAN_SET_CURRENT) {
+            let first_ua = raw
+                .trim()
+                .split(',')
+                .next()
+                .and_then(|v| v.trim().parse::<i32>().ok())
+                .unwrap_or(0);
+            if first_ua > 0 && first_ua < 5_500_000 {
+                let ok = write_sysfs_str(PATH_TRAN_SET_CURRENT, "6000000,6000000");
+                if !ok {
+                    TRAN_CURRENT_WRITABLE.store(false, Ordering::Relaxed);
+                }
+                log_info(&format!("tran_set_current lift ({first_ua} -> 6000000,6000000) ok={ok}"));
+            }
         }
     }
 }
