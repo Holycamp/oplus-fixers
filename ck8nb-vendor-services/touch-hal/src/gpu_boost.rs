@@ -1,11 +1,13 @@
-//! OPPO URCC-style event-driven Touch-to-GPU + DRAM Wake (CK8nB / CK8n).
+//! OPPO URCC + SchedAssist-style event-driven Touch-to-UX-CPU + GPU + DRAM Wake (CK8nB / CK8n).
 //!
 //! - Uses `libc::poll()` with infinite timeout (-1) when idle -> 0.00% idle CPU.
 //! - On finger touch (`EV_KEY` / `EV_ABS` from `mtk-tpd` / touchscreen `/dev/input/event*`):
-//!     * Normal (< 40.0 C): GPU -> OPP 13 (705 MHz), DRAM -> OPP 2 (3068 MHz)
-//!     * Thermal guard (>= 40.0 C): GPU -> OPP 18 (634 MHz), DRAM -> idle (-1)
-//! - Holds for 900 ms after last touch event to cover 120 Hz fling/blur tail,
-//!   then immediately restores GPU OPP 32 (350 MHz) and DRAM idle (-1).
+//!     * Normal (<= 44.0 C): pin /foreground to big cores (4-7) + UX uclamp 65% + latency_sensitive=1
+//!       (SystemUI/Launcher/SurfaceFlinger), /top-app uclamp 65%, GPU OPP 13 (705 MHz), DRAM OPP 2.
+//!     * Thermal guard (>= 45.0 C): /foreground 0-7 (no forced pinning), UX uclamp 26%, GPU OPP 18 (634 MHz), DRAM idle (-1).
+//! - Re-asserts every 100 ms while active (beats libPowerHal / mtkpower resets).
+//! - Holds 350 ms for short taps or 800 ms for flings, then immediately restores
+//!   /foreground 0-6, uclamp 0, latency_sensitive 0, GPU OPP 32 (350 MHz), and DRAM idle (-1).
 //! - Never grabs (`EVIOCGRAB`) the input device; zero interference with InputReader.
 
 use crate::logging;
@@ -20,6 +22,15 @@ const GED_BOOST_PATH: &str = "/sys/kernel/ged/hal/custom_boost_gpu_freq";
 const DDR_REQ_PATH: &str = "/sys/kernel/helio-dvfsrc/dvfsrc_req_ddr_opp";
 const BATT_TEMP_PATH: &str = "/sys/class/power_supply/battery/temp";
 
+const FG_UCLAMP_MIN_PATH: &str = "/dev/cpuctl/foreground/cpu.uclamp.min";
+const FG_UCLAMP_LAT_PATH: &str = "/dev/cpuctl/foreground/cpu.uclamp.latency_sensitive";
+const TOP_UCLAMP_MIN_PATH: &str = "/dev/cpuctl/top-app/cpu.uclamp.min";
+const TOP_UCLAMP_LAT_PATH: &str = "/dev/cpuctl/top-app/cpu.uclamp.latency_sensitive";
+const FG_CPUS_PATH: &str = "/dev/cpuset/foreground/cpus";
+const FG_CPUS_ACTIVE: &str = "4-7"; // Winning measured test: A78 big/prime cores only while touching
+const FG_CPUS_WARM: &str = "0-7";   // >= 45.0 C thermal guard: allow scheduler to drop to little cores
+const FG_CPUS_IDLE: &str = "0-6";   // Stock idle default: locks out prime core cpu7 when idle
+
 const GPU_OPP_NORMAL: &str = "13"; // 705 MHz (<= 44.0 C full speed)
 const GPU_OPP_WARM: &str = "18";   // 634 MHz (>= 45.0 C unified thermal throttle)
 const GPU_OPP_IDLE: &str = "32";   // 350 MHz idle floor
@@ -27,11 +38,16 @@ const GPU_OPP_IDLE: &str = "32";   // 350 MHz idle floor
 const DDR_OPP_ACTIVE: &str = "2";  // 3068 MHz (3.8x idle bandwidth for 120Hz Kawase blur)
 const DDR_OPP_IDLE: &str = "-1";   // Release DVFSRC request -> 800 MHz idle
 
+// MT6891Z/MT6893 verified cpu_capacity: little (A55)=241 (23.5%), big (A78)=917 (89.6%)
+const UX_UCLAMP_NORMAL: &str = "65"; // Winning measured test: cuts SystemUI jank 72.99% -> 37.08%
+const UX_UCLAMP_WARM: &str = "26";   // >= 45.0 C thermal guard (just above 241 little-core capacity)
+const UX_UCLAMP_IDLE: &str = "0";    // Idle -> 0% overhead
+
 const THROTTLE_STOP_TEMP_DECIC: i32 = 450;   // >= 45.0 C throttle
 const THROTTLE_RESUME_TEMP_DECIC: i32 = 440; // <= 44.0 C resume full speed
 const HOLD_TAP_MS: u64 = 350;                // Short tap/typing ripple (saves battery & temp)
 const HOLD_FLING_MS: u64 = 800;              // 120 Hz swipe/fling/blur deceleration tail
-const REASSERT_MS: u64 = 100;                // Re-assert every 100ms while active (beats libPowerHal reset to 32)
+const REASSERT_MS: u64 = 100;                // Re-assert every 100ms while active (beats mtkpower/libPowerHal)
 
 const EV_KEY: u16 = 0x01;
 const EV_ABS: u16 = 0x03;
@@ -105,16 +121,25 @@ fn check_throttled(currently_throttled: bool) -> bool {
     }
 }
 
-fn release_boost(has_gpu: bool, has_ddr: bool) {
+fn release_boost(has_gpu: bool, has_ddr: bool, has_ux: bool, has_fg_cpus: bool) {
     if has_gpu {
         let _ = fs::write(GED_BOOST_PATH, GPU_OPP_IDLE);
     }
     if has_ddr {
         let _ = fs::write(DDR_REQ_PATH, DDR_OPP_IDLE);
     }
+    if has_fg_cpus {
+        let _ = fs::write(FG_CPUS_PATH, FG_CPUS_IDLE);
+    }
+    if has_ux {
+        let _ = fs::write(FG_UCLAMP_MIN_PATH, UX_UCLAMP_IDLE);
+        let _ = fs::write(FG_UCLAMP_LAT_PATH, "0");
+        let _ = fs::write(TOP_UCLAMP_MIN_PATH, UX_UCLAMP_IDLE);
+        let _ = fs::write(TOP_UCLAMP_LAT_PATH, "0");
+    }
 }
 
-fn apply_boost(has_gpu: bool, has_ddr: bool, warm: bool) -> bool {
+fn apply_boost(has_gpu: bool, has_ddr: bool, has_ux: bool, has_fg_cpus: bool, warm: bool) -> bool {
     let mut ok = false;
     if has_gpu {
         let gpu_opp = if warm { GPU_OPP_WARM } else { GPU_OPP_NORMAL };
@@ -127,6 +152,23 @@ fn apply_boost(has_gpu: bool, has_ddr: bool, warm: bool) -> bool {
         if fs::write(DDR_REQ_PATH, ddr_opp).is_ok() {
             ok = true;
         }
+    }
+    if has_fg_cpus {
+        let fg_cpus = if warm { FG_CPUS_WARM } else { FG_CPUS_ACTIVE };
+        if fs::write(FG_CPUS_PATH, fg_cpus).is_ok() {
+            ok = true;
+        }
+    }
+    if has_ux {
+        let ux_min = if warm { UX_UCLAMP_WARM } else { UX_UCLAMP_NORMAL };
+        if fs::write(FG_UCLAMP_MIN_PATH, ux_min).is_ok() {
+            ok = true;
+        }
+        let _ = fs::write(FG_UCLAMP_LAT_PATH, "1");
+        if fs::write(TOP_UCLAMP_MIN_PATH, ux_min).is_ok() {
+            ok = true;
+        }
+        let _ = fs::write(TOP_UCLAMP_LAT_PATH, "1");
     }
     ok
 }
@@ -146,7 +188,21 @@ fn run_loop() {
             false
         }
     };
-    if !has_gpu && !has_ddr {
+    let has_fg_cpus = match fs::OpenOptions::new().write(true).open(FG_CPUS_PATH) {
+        Ok(_) => true,
+        Err(e) => {
+            logging::error(&format!("mini_urcc: cannot open {FG_CPUS_PATH}: {e}"));
+            false
+        }
+    };
+    let has_ux = match fs::OpenOptions::new().write(true).open(FG_UCLAMP_MIN_PATH) {
+        Ok(_) => true,
+        Err(e) => {
+            logging::error(&format!("mini_urcc: cannot open {FG_UCLAMP_MIN_PATH}: {e}"));
+            false
+        }
+    };
+    if !has_gpu && !has_ddr && !has_ux && !has_fg_cpus {
         logging::error("mini_urcc: no writable boost nodes (disabled)");
         return;
     }
@@ -166,7 +222,7 @@ fn run_loop() {
     };
 
     logging::info(&format!(
-        "mini_urcc: active on {desc} (gpu={has_gpu} OPP {GPU_OPP_NORMAL}/{GPU_OPP_WARM}, ddr={has_ddr} OPP {DDR_OPP_ACTIVE}, throttle>=45C/resume<=44C, hold={HOLD_TAP_MS}/{HOLD_FLING_MS}ms)"
+        "mini_urcc: active on {desc} (gpu={has_gpu} OPP {GPU_OPP_NORMAL}/{GPU_OPP_WARM}, ddr={has_ddr} OPP {DDR_OPP_ACTIVE}, fg_cpus={has_fg_cpus} {FG_CPUS_ACTIVE}/{FG_CPUS_WARM}->{FG_CPUS_IDLE}, ux={has_ux} uclamp {UX_UCLAMP_NORMAL}/{UX_UCLAMP_WARM}, throttle>=45C/resume<=44C, hold={HOLD_TAP_MS}/{HOLD_FLING_MS}ms)"
     ));
 
     let mut boosted = false;
@@ -188,12 +244,12 @@ fn run_loop() {
         let timeout_ms: libc::c_int = if boosted {
             let now = Instant::now();
             if now >= deadline {
-                release_boost(has_gpu, has_ddr);
+                release_boost(has_gpu, has_ddr, has_ux, has_fg_cpus);
                 boosted = false;
                 -1
             } else {
                 if now.duration_since(last_apply) >= Duration::from_millis(REASSERT_MS) {
-                    let _ = apply_boost(has_gpu, has_ddr, boosted_warm);
+                    let _ = apply_boost(has_gpu, has_ddr, has_ux, has_fg_cpus, boosted_warm);
                     last_apply = now;
                 }
                 let rem = deadline.duration_since(now).as_millis();
@@ -223,10 +279,10 @@ fn run_loop() {
             if boosted {
                 let now = Instant::now();
                 if now >= deadline {
-                    release_boost(has_gpu, has_ddr);
+                    release_boost(has_gpu, has_ddr, has_ux, has_fg_cpus);
                     boosted = false;
                 } else if now.duration_since(last_apply) >= Duration::from_millis(REASSERT_MS) {
-                    let _ = apply_boost(has_gpu, has_ddr, boosted_warm);
+                    let _ = apply_boost(has_gpu, has_ddr, has_ux, has_fg_cpus, boosted_warm);
                     last_apply = now;
                 }
             }
@@ -272,7 +328,7 @@ fn run_loop() {
                 if !boosted {
                     let warm = check_throttled(boosted_warm);
                     last_temp_check = now;
-                    if apply_boost(has_gpu, has_ddr, warm) {
+                    if apply_boost(has_gpu, has_ddr, has_ux, has_fg_cpus, warm) {
                         boosted = true;
                         boosted_warm = warm;
                         last_apply = now;
@@ -283,7 +339,7 @@ fn run_loop() {
                         last_temp_check = now;
                     }
                     if now.duration_since(last_apply) >= Duration::from_millis(REASSERT_MS) {
-                        let _ = apply_boost(has_gpu, has_ddr, boosted_warm);
+                        let _ = apply_boost(has_gpu, has_ddr, has_ux, has_fg_cpus, boosted_warm);
                         last_apply = now;
                     }
                 }
