@@ -27,26 +27,26 @@ const FG_UCLAMP_LAT_PATH: &str = "/dev/cpuctl/foreground/cpu.uclamp.latency_sens
 const TOP_UCLAMP_MIN_PATH: &str = "/dev/cpuctl/top-app/cpu.uclamp.min";
 const TOP_UCLAMP_LAT_PATH: &str = "/dev/cpuctl/top-app/cpu.uclamp.latency_sensitive";
 const FG_CPUS_PATH: &str = "/dev/cpuset/foreground/cpus";
-const FG_CPUS_ACTIVE: &str = "4-7"; // Winning measured test: A78 big/prime cores only while touching
+const FG_CPUS_ACTIVE: &str = "0-7"; // Allow scheduler to place UI on A78 via uclamp without trapping helper threads
 const FG_CPUS_WARM: &str = "0-7";   // >= 45.0 C thermal guard: allow scheduler to drop to little cores
 const FG_CPUS_IDLE: &str = "0-6";   // Stock idle default: locks out prime core cpu7 when idle
 
-const GPU_OPP_NORMAL: &str = "13"; // 705 MHz (<= 44.0 C full speed)
-const GPU_OPP_WARM: &str = "18";   // 634 MHz (>= 45.0 C unified thermal throttle)
+const GPU_OPP_NORMAL: &str = "22"; // 550 MHz (GPU utilization measured 0-48% idle; saves heat & power)
+const GPU_OPP_WARM: &str = "26";   // 460 MHz (>= 45.0 C TBAT or >= 72.0 C CPU thermal guard)
 const GPU_OPP_IDLE: &str = "32";   // 350 MHz idle floor
 
-const DDR_OPP_ACTIVE: &str = "2";  // 3068 MHz (3.8x idle bandwidth for 120Hz Kawase blur)
+const DDR_OPP_ACTIVE: &str = "-1"; // Auto DRAM scaling (avoids forced 3068 MHz heat burn on every swipe)
 const DDR_OPP_IDLE: &str = "-1";   // Release DVFSRC request -> 800 MHz idle
 
 // MT6891Z/MT6893 verified cpu_capacity: little (A55)=241 (23.5%), big (A78)=917 (89.6%)
-const UX_UCLAMP_NORMAL: &str = "65"; // Winning measured test: cuts SystemUI jank 72.99% -> 37.08%
+const UX_UCLAMP_NORMAL: &str = "35"; // Cool A78 efficiency sweet spot (>23.5% A55 cap, avoids 2.6 GHz -> 87C -> 437 MHz PPM clamp)
 const UX_UCLAMP_WARM: &str = "26";   // >= 45.0 C thermal guard (just above 241 little-core capacity)
 const UX_UCLAMP_IDLE: &str = "0";    // Idle -> 0% overhead
 
 const THROTTLE_STOP_TEMP_DECIC: i32 = 450;   // >= 45.0 C throttle
 const THROTTLE_RESUME_TEMP_DECIC: i32 = 440; // <= 44.0 C resume full speed
-const HOLD_TAP_MS: u64 = 350;                // Short tap/typing ripple (saves battery & temp)
-const HOLD_FLING_MS: u64 = 800;              // 120 Hz swipe/fling/blur deceleration tail
+const HOLD_TAP_MS: u64 = 250;                // Short tap/typing ripple (saves battery & temp)
+const HOLD_FLING_MS: u64 = 450;              // 120 Hz swipe/fling/blur deceleration tail (prevents heat soak)
 const REASSERT_MS: u64 = 100;                // Re-assert every 100ms while active (beats mtkpower/libPowerHal)
 
 const EV_KEY: u16 = 0x01;
@@ -105,20 +105,44 @@ fn open_touch_input() -> Option<(RawFd, String)> {
     None
 }
 
-fn check_throttled(currently_throttled: bool) -> bool {
-    let Some(t) = fs::read_to_string(BATT_TEMP_PATH)
-        .ok()
-        .and_then(|s| s.trim().parse::<i32>().ok())
-    else {
-        return currently_throttled;
-    };
-    if t >= THROTTLE_STOP_TEMP_DECIC {
-        true
-    } else if t <= THROTTLE_RESUME_TEMP_DECIC {
-        false
-    } else {
-        currently_throttled
+const CPU_THROTTLE_STOP_MILLIC: i32 = 72_000;   // >= 72.0 C mtktscpu: back off before 83 C PPM 437 MHz clamp
+const CPU_THROTTLE_RESUME_MILLIC: i32 = 68_000; // <= 68.0 C mtktscpu: resume normal uclamp=35
+
+fn find_cpu_thermal_path() -> Option<String> {
+    for i in 0..40 {
+        let tp = format!("/sys/class/thermal/thermal_zone{i}/type");
+        if let Ok(name) = fs::read_to_string(&tp) {
+            if name.trim() == "mtktscpu" {
+                return Some(format!("/sys/class/thermal/thermal_zone{i}/temp"));
+            }
+        }
     }
+    None
+}
+
+fn read_cpu_temp_millic() -> Option<i32> {
+    use std::sync::OnceLock;
+    static CPU_PATH: OnceLock<Option<String>> = OnceLock::new();
+    let p = CPU_PATH.get_or_init(find_cpu_thermal_path).as_deref()?;
+    fs::read_to_string(p).ok()?.trim().parse::<i32>().ok()
+}
+
+fn check_throttled(currently_throttled: bool) -> bool {
+    let tbat = fs::read_to_string(BATT_TEMP_PATH)
+        .ok()
+        .and_then(|s| s.trim().parse::<i32>().ok());
+    let tcpu = read_cpu_temp_millic();
+    let hot_bat = tbat.map(|t| t >= THROTTLE_STOP_TEMP_DECIC).unwrap_or(false);
+    let hot_cpu = tcpu.map(|t| t >= CPU_THROTTLE_STOP_MILLIC).unwrap_or(false);
+    if hot_bat || hot_cpu {
+        return true;
+    }
+    let cool_bat = tbat.map(|t| t <= THROTTLE_RESUME_TEMP_DECIC).unwrap_or(true);
+    let cool_cpu = tcpu.map(|t| t <= CPU_THROTTLE_RESUME_MILLIC).unwrap_or(true);
+    if cool_bat && cool_cpu {
+        return false;
+    }
+    currently_throttled
 }
 
 fn release_boost(has_gpu: bool, has_ddr: bool, has_ux: bool, has_fg_cpus: bool) {
