@@ -96,8 +96,13 @@ const PATH_THERMAL_THROTTLE: &str = "/sys/devices/platform/charger/Thermal_throt
 const PATH_CLABCCT: &str = "/proc/driver/thermal/clabcct";
 const CLABCCT_UNLOCKED: &str = "65000 1000 200000 5 6000 6000";
 const CLABCCT_STOCK: &str = "51000 1000 200000 5 2000 0";
+const PATH_CLABCCT_LCMOFF: &str = "/proc/driver/thermal/clabcct_lcmoff";
+const CLABCCT_LCMOFF_UNLOCKED: &str = "0 65000 1000 200000 5 6000 6000";
+const CLABCCT_LCMOFF_STOCK: &str = "1 53000 1000 200000 5 2000 600";
 static CLABCCT_UNLOCKED_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CLABCCT_WRITABLE: AtomicBool = AtomicBool::new(true);
+static CLABCCT_LCMOFF_UNLOCKED_ACTIVE: AtomicBool = AtomicBool::new(false);
+static CLABCCT_LCMOFF_WRITABLE: AtomicBool = AtomicBool::new(true);
 const PATH_TRAN_OTG_CTL: &str = "/sys/devices/platform/odm/odm:tran_battery/OTG_CTL";
 const PATH_TYPEC_POWER_ROLE: &str = "/sys/class/typec/port0/power_role";
 const PATH_TRAN_SET_CURRENT: &str = "/sys/devices/platform/odm/odm:tran_battery/tran_set_current";
@@ -131,6 +136,9 @@ fn restore_clabcct_stock() {
     if CLABCCT_UNLOCKED_ACTIVE.swap(false, Ordering::Relaxed) && CLABCCT_WRITABLE.load(Ordering::Relaxed) {
         let _ = write_sysfs_str(PATH_CLABCCT, CLABCCT_STOCK);
     }
+    if CLABCCT_LCMOFF_UNLOCKED_ACTIVE.swap(false, Ordering::Relaxed) && CLABCCT_LCMOFF_WRITABLE.load(Ordering::Relaxed) {
+        let _ = write_sysfs_str(PATH_CLABCCT_LCMOFF, CLABCCT_LCMOFF_STOCK);
+    }
 }
 
 fn sync_full_speed_charge_guard(online: bool, pc_online: bool, bypass: bool, temp_decic: i32, cap: i32) {
@@ -158,6 +166,21 @@ fn sync_full_speed_charge_guard(online: bool, pc_online: bool, bypass: bool, tem
                     CLABCCT_UNLOCKED_ACTIVE.store(true, Ordering::Relaxed);
                 } else {
                     CLABCCT_WRITABLE.store(false, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+    // Also unlock screen-off AP cooler (clabcct_lcmoff, 7-field format) below 45.0C TBAT / 95% SOC;
+    // stock policy_enable=1 caps screen-off charging to 2000 mA.
+    if CLABCCT_LCMOFF_WRITABLE.load(Ordering::Relaxed) {
+        if let Ok(raw) = fs::read_to_string(PATH_CLABCCT_LCMOFF) {
+            let needs_unlock = raw.lines().next().map(|l| l.trim().ends_with(" 1")).unwrap_or(false)
+                || raw.lines().nth(1).and_then(|l| l.trim().parse::<i32>().ok()).unwrap_or(0) < 5500;
+            if needs_unlock {
+                if write_sysfs_str(PATH_CLABCCT_LCMOFF, CLABCCT_LCMOFF_UNLOCKED) {
+                    CLABCCT_LCMOFF_UNLOCKED_ACTIVE.store(true, Ordering::Relaxed);
+                } else {
+                    CLABCCT_LCMOFF_WRITABLE.store(false, Ordering::Relaxed);
                 }
             }
         }
