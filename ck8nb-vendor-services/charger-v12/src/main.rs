@@ -93,6 +93,11 @@ const PATH_INPUT_SUSPEND: &str = "/sys/class/power_supply/battery/input_suspend"
 const PATH_TRAN_AICHG_DISABLE: &str = "/sys/devices/platform/charger/tran_aichg_disable_charger";
 const PATH_MTK_CURRENT_CMD: &str = "/proc/mtk_battery_cmd/current_cmd";
 const PATH_THERMAL_THROTTLE: &str = "/sys/devices/platform/charger/Thermal_throttle";
+const PATH_CLABCCT: &str = "/proc/driver/thermal/clabcct";
+const CLABCCT_UNLOCKED: &str = "65000 1000 200000 5 6000 6000";
+const CLABCCT_STOCK: &str = "51000 1000 200000 5 2000 0";
+static CLABCCT_UNLOCKED_ACTIVE: AtomicBool = AtomicBool::new(false);
+static CLABCCT_WRITABLE: AtomicBool = AtomicBool::new(true);
 const PATH_TRAN_OTG_CTL: &str = "/sys/devices/platform/odm/odm:tran_battery/OTG_CTL";
 const PATH_TYPEC_POWER_ROLE: &str = "/sys/class/typec/port0/power_role";
 const PATH_TRAN_SET_CURRENT: &str = "/sys/devices/platform/odm/odm:tran_battery/tran_set_current";
@@ -122,13 +127,40 @@ fn is_thermal_throttled(temp_decic: i32) -> bool {
     }
 }
 
+fn restore_clabcct_stock() {
+    if CLABCCT_UNLOCKED_ACTIVE.swap(false, Ordering::Relaxed) && CLABCCT_WRITABLE.load(Ordering::Relaxed) {
+        let _ = write_sysfs_str(PATH_CLABCCT, CLABCCT_STOCK);
+    }
+}
+
 fn sync_full_speed_charge_guard(online: bool, pc_online: bool, bypass: bool, temp_decic: i32, cap: i32) {
     if !online || pc_online || bypass {
         THERMAL_THROTTLED.store(false, Ordering::Relaxed);
+        restore_clabcct_stock();
         return;
     }
     if is_thermal_throttled(temp_decic) || cap >= FULL_SPEED_MAX_CAP {
+        restore_clabcct_stock();
         return;
+    }
+    // Keep MTK AP-temp cooler (clabcct) unlocked below 45.0C TBAT / 95% SOC;
+    // stock 51C AP cap drops battery current 2000 -> 900 -> 0 mA even at TBAT=40C.
+    if CLABCCT_WRITABLE.load(Ordering::Relaxed) {
+        if let Ok(raw) = fs::read_to_string(PATH_CLABCCT) {
+            let cur_ma = raw
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().next())
+                .and_then(|v| v.parse::<i32>().ok())
+                .unwrap_or(0);
+            if cur_ma < 5500 {
+                if write_sysfs_str(PATH_CLABCCT, CLABCCT_UNLOCKED) {
+                    CLABCCT_UNLOCKED_ACTIVE.store(true, Ordering::Relaxed);
+                } else {
+                    CLABCCT_WRITABLE.store(false, Ordering::Relaxed);
+                }
+            }
+        }
     }
     // Clear MTK thermal_manager current_cmd throttle back to unthrottled ("0 0")
     if let Ok(cur_cmd) = fs::read_to_string(PATH_MTK_CURRENT_CMD) {
