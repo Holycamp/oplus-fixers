@@ -1,0 +1,7 @@
+service vendor.charger-v12 /vendor/bin/hw/vendor.oplus.hardware.charger-V12-service
+    class hal
+    user root
+    group system
+    interface aidl vendor.oplus.hardware.charger.ICharger/default
+    oom_score_adj -1000
+    restart_period 5

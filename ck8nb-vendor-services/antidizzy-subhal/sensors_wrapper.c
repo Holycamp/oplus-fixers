@@ -835,7 +835,9 @@ static int wrap_poll(sensors_poll_device_1_t* dev, sensors_event_t* data, int co
                         w->shake_peak_count++;
                         w->shake_last_peak_ns = ts;
                     }
-                    if (w->shake_peak_count >= 2) {
+                    /* out < count is guaranteed by the for-loop guard at line 802; explicit re-check
+                     * here keeps this write bounded even if the loop guard is ever relaxed. */
+                    if (w->shake_peak_count >= 2 && out < count) {
                         sensors_event_t* ev = &data[out++];
                         memset(ev, 0, sizeof(*ev));
                         ev->version   = (int32_t)sizeof(sensors_event_t);

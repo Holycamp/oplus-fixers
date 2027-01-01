@@ -9,4 +9,9 @@
         <version>2</version>
         <fqname>IMixLut3D/default</fqname>
     </hal>
+    <hal format="aidl">
+        <name>vendor.oplus.hardware.displaypanelfeature.IDisplayPanelFeature</name>
+        <version>1</version>
+        <fqname>IDisplayPanelFeature/default</fqname>
+    </hal>
 </manifest>

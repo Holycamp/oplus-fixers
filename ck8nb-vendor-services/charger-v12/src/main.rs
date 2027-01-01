@@ -14,8 +14,10 @@
 //! - Real live wattage (VBUS*IBUS if present, else real live charging Vbat*Ibat; never counts drain as charge).
 //! - Real PC USB detection using actual kernel nodes (`charger/type`, `charger/usb_type`, `tran-auto-test/chg_type`,
 //!   plus `usb/type`, `usb/usb_type`); never trusts `fast_chg_indicator` (which reads 1 on PC USB).
-//! - SuperVOOC triggers only on genuine fast charging (`!is_pc_sdp && (ta_w >= 20 || vbus_mv >= 6500 || live_watts >= 15)`).
+//! - SuperVOOC triggers only on genuine fast charging (`!is_pc_sdp && (vbus_mv >= 6500 || live_watts >= 15)`).
 //! - Safe toggle-only Bypass Charging (never auto-clears in getter; `switch=1` ON / `switch=0` OFF + `arg2` fix).
+//! - Honest live-wattage tiering on all chargers (`<=20W Normal/0, 21-32W VOOC/1, >=33W SuperVOOC/3`)
+//!   so CV taper shows the real tier instead of inflating to SuperVOOC. PC USB stays tier 0 (Normal).
 
 use rsbinder::{
     hub, Binder, Interface, Parcel, ProcessState, Result as BinderResult, Stability, StatusCode,
@@ -151,8 +153,8 @@ fn restore_clabcct_stock() {
     }
 }
 
-fn sync_full_speed_charge_guard(online: bool, _pc_online: bool, bypass: bool, temp_decic: i32, cap: i32) {
-    if !online || bypass {
+fn sync_full_speed_charge_guard(online: bool, pc_online: bool, bypass: bool, temp_decic: i32, cap: i32) {
+    if !online || pc_online || bypass {
         THERMAL_THROTTLED.store(false, Ordering::Relaxed);
         restore_clabcct_stock();
         return;
@@ -488,13 +490,7 @@ fn read_snapshot_fresh() -> ChgSnapshot {
         0
     };
 
-    let ta_w = if online && !bypass {
-        read_sysfs_i32(PATH_TA_POWER, 0)
-            .max(read_sysfs_i32(PATH_ADAPTER_CAP, 0))
-            .clamp(0, 100)
-    } else {
-        0
-    };
+    // ta_w / adapter_capacity no longer used for tiering — honest live_watts only.
 
     let tran_vbus_mv = if online { read_sysfs_i32(PATH_TRAN_VBUS, 0) } else { 0 };
     let tran_ibus_ma = if online { read_sysfs_i32(PATH_TRAN_IBUS, 0).abs() } else { 0 };
@@ -502,41 +498,44 @@ fn read_snapshot_fresh() -> ChgSnapshot {
     let tran_ita_ma = if online { read_sysfs_i32(PATH_TRAN_ITA, 0).abs() } else { 0 };
 
     // Compute real live measured wattage across BOTH charge-pump (vta*ita) and buck (vbus*ibus / vbat*ibat) paths.
+    // Result in tenths of a watt (e.g. 335 = 33.5W) so decimals survive for display.
     let w_ta = if tran_vta_mv >= 3000 && tran_ita_ma >= 50 {
-        (((tran_vta_mv as i64 * tran_ita_ma as i64) + 500_000) / 1_000_000) as i32
+        (((tran_vta_mv as i64 * tran_ita_ma as i64) + 50_000) / 100_000) as i32
     } else {
         0
     };
     let w_tran_bus = if tran_vbus_mv >= 3000 && tran_ibus_ma >= 50 {
-        (((tran_vbus_mv as i64 * tran_ibus_ma as i64) + 500_000) / 1_000_000) as i32
+        (((tran_vbus_mv as i64 * tran_ibus_ma as i64) + 50_000) / 100_000) as i32
     } else {
         0
     };
     let w_bus = if vbus_mv >= 3000 && ibus_ma >= 50 {
-        (((vbus_mv as i64 * ibus_ma as i64) + 500_000) / 1_000_000) as i32
+        (((vbus_mv as i64 * ibus_ma as i64) + 50_000) / 100_000) as i32
     } else {
         0
     };
     let w_bat = if bat_chg_ma > 50 {
-        (((vol_mv as i64 * bat_chg_ma as i64) + 500_000) / 1_000_000) as i32
+        (((vol_mv as i64 * bat_chg_ma as i64) + 50_000) / 100_000) as i32
     } else {
         0
     };
     let live_watts = if !online || bypass {
         0
     } else {
-        w_ta.max(w_tran_bus).max(w_bus).max(w_bat).max(1)
+        w_ta.max(w_tran_bus).max(w_bus).max(w_bat).max(10)
     }
-    .clamp(0, 100);
+    .clamp(0, 1000);
 
     let is_pc_sdp = online && detect_pc_usb();
     // Strict 3-tier charging display (wall-only, never PC USB or bypass):
-    // Uses live_watts.max(ta_w) so a 33W PE5 charger stays SuperVOOC + decimals during >80% CV taper
-    // while normal <=20W chargers and PC USB stay Normal (0), and live_watts stays honest.
-    let tier_watts = live_watts.max(ta_w);
-    let chg_tier = if !online || is_pc_sdp || bypass || tier_watts <= 20 {
+    // <= 20W -> 0 (Normal), 21..32W -> 1 (VOOC), >= 33W -> 3 (SuperVOOC)
+    // Honest live measured wattage only — tier reflects real power, never inflated by ta_w.
+    // <= 20W -> 0 (Normal), 21..32W -> 1 (VOOC), >= 33W -> 3 (SuperVOOC)
+    // PC USB and bypass always tier 0 (Normal).
+    let tier_watts = live_watts;
+    let chg_tier = if !online || is_pc_sdp || bypass || tier_watts <= 200 {
         0
-    } else if tier_watts >= 33 {
+    } else if tier_watts >= 330 {
         3
     } else {
         1
@@ -644,10 +643,20 @@ fn set_bypass_state(enable: bool) {
     BYPASS_ACTIVE.store(final_enable, Ordering::Relaxed);
     let val = if final_enable { "1" } else { "0" };
     let inv = if final_enable { "0" } else { "1" };
+    let mut wrote_any = false;
     for &p in BYPASS_PATHS {
-        write_sysfs_str(p, val);
+        if write_sysfs_str(p, val) {
+            wrote_any = true;
+        } else {
+            log_info(&format!("bypass node not writable: {p}"));
+        }
     }
-    write_sysfs_str(PATH_MMI_CHG_ENABLE, inv);
+    if !wrote_any {
+        log_info("bypass: none of the BYPASS_PATHS nodes are writable on this device");
+    }
+    if !write_sysfs_str(PATH_MMI_CHG_ENABLE, inv) {
+        log_info(&format!("mmi node not writable: {PATH_MMI_CHG_ENABLE}"));
+    }
     invalidate_cache();
 }
 
@@ -709,8 +718,8 @@ fn build_ui_soc_decimal(s: &ChgSnapshot) -> String {
     }
     let soc_x100 = s.soc_x100.clamp(100, 9999);
     let chg_ma = s.bat_chg_ma.max(0);
-    // Always keep decimal rate >= 5 while plugged in & charging (Slow, VOOC, or SuperVOOC)
-    let rate = (chg_ma / 60).clamp(5, 100);
+    // Decimal rate 0 when not actually drawing charge current (honest: never inflate speed).
+    let rate = if chg_ma == 0 { 0 } else { (chg_ma / 60).clamp(5, 100) };
     format!("{rate},{soc_x100},0,0,0,0,0,0")
 }
 
@@ -719,7 +728,7 @@ fn build_json_update() -> String {
     let rm = (s.cap * s.fcc_mah) / 100;
     let bypass = if s.bypass { 1 } else { 0 };
     let icon = s.chg_tier;
-    let power = if s.online && !s.bypass { s.live_watts } else { 0 };
+    let power = if s.online && !s.bypass { s.live_watts as f64 / 10.0 } else { 0.0 };
     // Always enable decimal ring while plugged in & charging (uiIconType still enforces 3-tier Normal/VOOC/SuperVOOC)
     let fast = if s.online && !s.bypass { 1 } else { 0 };
     let rem_min = if s.online && !s.bypass && s.cap < 100 {
@@ -742,7 +751,7 @@ fn build_soh_mesg() -> String {
     let cc = rm * 1000;
 
     let dec_val = if s.online && !s.bypass && s.cap < 100 { s.soc_x100.clamp(100, 9999) } else { 0 };
-    let dec_rate = if !s.online || s.bypass || s.cap >= 100 { 0 } else if s.live_watts >= 25 { 90 } else if s.live_watts >= 15 { 60 } else { 30 };
+    let dec_rate = if !s.online || s.bypass || s.cap >= 100 { 0 } else if s.live_watts >= 250 { 90 } else if s.live_watts >= 150 { 60 } else { 30 };
     format!(
         "soh={};fcc={};rm={};cc={};vol={};temp={};cur={};soc={};batt_auth=1;cycle={};qmax={};soc_decimal={};soc_decimal_rate={}",
         s.soh, s.fcc_mah, rm, cc, s.vol_mv, s.temp, s.cur_ma, s.cap, s.cycle, s.fcc_mah, dec_val, dec_rate
@@ -852,7 +861,11 @@ impl rsbinder::Remotable for ChargerBinderService {
                 if arg1.contains("Update") || cmd == 30 {
                     return reply_ok_str(reply, &build_json_update());
                 }
-                let real_watts = if s.online && !s.bypass { s.live_watts.to_string() } else { "0".to_string() };
+                let real_watts = if s.online && !s.bypass {
+                    format!("{}.{}W", s.live_watts / 10, s.live_watts % 10)
+                } else {
+                    "0W".to_string()
+                };
                 match cmd {
                     0 => reply_ok_str(reply, match s.chg_tier { 3 => "3", 1 => "1", _ => "0" }),
                     1 | 2 | 3 | 4 | 5 | 20 => reply_ok_str(reply, &real_watts),
@@ -1046,8 +1059,9 @@ fn main() {
     }
     set_bypass_state(false);
     std::thread::spawn(|| loop {
-        // Fast while plugged (thermal guard needs it), slow on battery to cut wakeups.
-        let secs = if read_snapshot_fresh().online { 3 } else { 10 };
+        // Keep the thermal guard alive between binder calls; respect the cache so we do not
+        // re-read sysfs when a snapshot is still fresh. Slow on battery to cut wakeups.
+        let secs = if get_snapshot().online { 5 } else { 30 };
         std::thread::sleep(Duration::from_secs(secs));
     });
     if let Err(e) = ProcessState::init_default() {

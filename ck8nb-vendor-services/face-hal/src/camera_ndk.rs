@@ -10,7 +10,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use crate::aidl::android::hardware::common::NativeHandle::NativeHandle;
+use crate::bindings::android::hardware::common::NativeHandle::NativeHandle;
 use crate::{log_err, log_info};
 
 const AIMAGE_FORMAT_YUV_420_888: i32 = 0x23;

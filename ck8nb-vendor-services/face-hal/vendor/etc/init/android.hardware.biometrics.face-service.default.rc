@@ -1,5 +1,6 @@
 service vendor.face-default /vendor/bin/hw/android.hardware.biometrics.face-service.default
     class late_start
+    interface aidl android.hardware.biometrics.face.IFace/default
     user system
     group system camera
     task_profiles ProcessCapacityHigh

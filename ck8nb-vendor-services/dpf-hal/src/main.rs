@@ -299,7 +299,10 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 /// `BTN_TOUCH` (330) or `KEY_FOD_TRAN` (195) is physically held down on the glass right now.
 /// Returns `Some(true)` if finger is on glass, `Some(false)` if lifted, `None` if ioctl unavailable.
 fn is_finger_physically_down() -> Option<bool> {
-    const EVIOCGKEY_96: libc::c_int = 0x8060_4518u32 as libc::c_int;
+    // EVIOCGKEY(len) = _IOC(_IOC_READ, 'E', 0x24, len)  [include/uapi/linux/input.h]
+    // ARM64: _IOC_READ=1, dirshift=30, typeshift=8, nrshift=0, sizeshift=16
+    // EVIOCGKEY(96) = (1<<30) | ('E'<<8) | 0x24 | (96<<16) = 0x40604524
+    const EVIOCGKEY_96: libc::c_int = 0x4060_4524u32 as libc::c_int;
     let path = find_touch_evdev();
     let cpath = CString::new(path).ok()?;
     let mut bits = [0u8; 96];
