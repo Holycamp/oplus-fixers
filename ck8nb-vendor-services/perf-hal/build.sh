@@ -9,5 +9,5 @@ export AR_aarch64_linux_android="$TC/llvm-ar"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TC/aarch64-linux-android30-clang"
 cargo build --release --target aarch64-linux-android
 mkdir -p out
-cp target/aarch64-linux-android/release/perf-hal-service out/vendor.oplus.hardware.performance-service
+cp target/aarch64-linux-android/release/vendor-oplus-performance-service out/vendor.oplus.hardware.performance-service
 file out/vendor.oplus.hardware.performance-service

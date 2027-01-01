@@ -1,11 +1,19 @@
 [package]
-name = "vendor.oplus.hardware.charger-V12-service"
-version = "12.11.0"
+name = "vendor-oplus-charger-v12"
+version = "12.27.9"
 edition = "2021"
 
+[[bin]]
+name = "vendor-oplus-charger-v12"
+path = "src/main.rs"
+
 [dependencies]
-rsbinder = "1"
+rsbinder = "0.13"
 libc = "0.2"
 
 [profile.release]
-opt-level = 3
+opt-level = 2
+lto = "thin"
+codegen-units = 4
+panic = "abort"
+strip = true
