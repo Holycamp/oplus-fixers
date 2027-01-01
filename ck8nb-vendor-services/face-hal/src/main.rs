@@ -44,7 +44,7 @@ use face_engine::{
     match_threshold, next_free_face_id, remove_faces, save_face, DetectResult, EMBED_DIM,
     ENROLL_SAMPLES, MAX_FACES_PER_USER,
 };
-use logging::{error, info};
+pub use logging::{error, info, log_err, log_info};
 use rsbinder::{hub, BinderResult, Interface, ProcessState, Strong};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
