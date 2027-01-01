@@ -151,8 +151,8 @@ fn restore_clabcct_stock() {
     }
 }
 
-fn sync_full_speed_charge_guard(online: bool, pc_online: bool, bypass: bool, temp_decic: i32, cap: i32) {
-    if !online || pc_online || bypass {
+fn sync_full_speed_charge_guard(online: bool, _pc_online: bool, bypass: bool, temp_decic: i32, cap: i32) {
+    if !online || bypass {
         THERMAL_THROTTLED.store(false, Ordering::Relaxed);
         restore_clabcct_stock();
         return;
@@ -488,7 +488,7 @@ fn read_snapshot_fresh() -> ChgSnapshot {
         0
     };
 
-    let _ta_w = if online && !bypass {
+    let ta_w = if online && !bypass {
         read_sysfs_i32(PATH_TA_POWER, 0)
             .max(read_sysfs_i32(PATH_ADAPTER_CAP, 0))
             .clamp(0, 100)
@@ -531,10 +531,12 @@ fn read_snapshot_fresh() -> ChgSnapshot {
 
     let is_pc_sdp = online && detect_pc_usb();
     // Strict 3-tier charging display (wall-only, never PC USB or bypass):
-    // <= 20W -> 0 (Normal), 21..32W -> 1 (VOOC), >= 33W -> 3 (SuperVOOC)
-    let chg_tier = if !online || is_pc_sdp || bypass || live_watts <= 20 {
+    // Uses live_watts.max(ta_w) so a 33W PE5 charger stays SuperVOOC + decimals during >80% CV taper
+    // while normal <=20W chargers and PC USB stay Normal (0), and live_watts stays honest.
+    let tier_watts = live_watts.max(ta_w);
+    let chg_tier = if !online || is_pc_sdp || bypass || tier_watts <= 20 {
         0
-    } else if live_watts >= 33 {
+    } else if tier_watts >= 33 {
         3
     } else {
         1
