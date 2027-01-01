@@ -96,6 +96,9 @@ const PATH_THERMAL_THROTTLE: &str = "/sys/devices/platform/charger/Thermal_throt
 const PATH_CLABCCT: &str = "/proc/driver/thermal/clabcct";
 const CLABCCT_UNLOCKED: &str = "65000 1000 200000 5 6000 6000";
 const CLABCCT_STOCK: &str = "51000 1000 200000 5 2000 0";
+const PATH_WAKE_LOCK: &str = "/sys/power/wake_lock";
+// Name + timeout in ns: expires by itself if the HAL dies or the charger is pulled.
+const WAKE_LOCK_REQUEST: &str = "ck8nb_charger 15000000000";
 const PATH_CLABCCT_LCMOFF: &str = "/proc/driver/thermal/clabcct_lcmoff";
 const CLABCCT_LCMOFF_UNLOCKED: &str = "0 65000 1000 200000 5 6000 6000";
 const CLABCCT_LCMOFF_STOCK: &str = "1 53000 1000 200000 5 2000 600";
@@ -132,17 +135,24 @@ fn is_thermal_throttled(temp_decic: i32) -> bool {
     }
 }
 
+// Judged from the node too, so a HAL restart or manual write cannot leave it unlocked.
+fn is_clabcct_unlocked(path: &str) -> bool {
+    fs::read_to_string(path).map(|r| r.contains("target_temp 65000")).unwrap_or(false)
+}
+
 fn restore_clabcct_stock() {
-    if CLABCCT_UNLOCKED_ACTIVE.swap(false, Ordering::Relaxed) && CLABCCT_WRITABLE.load(Ordering::Relaxed) {
+    let ours = CLABCCT_UNLOCKED_ACTIVE.swap(false, Ordering::Relaxed);
+    if (ours || is_clabcct_unlocked(PATH_CLABCCT)) && CLABCCT_WRITABLE.load(Ordering::Relaxed) {
         let _ = write_sysfs_str(PATH_CLABCCT, CLABCCT_STOCK);
     }
-    if CLABCCT_LCMOFF_UNLOCKED_ACTIVE.swap(false, Ordering::Relaxed) && CLABCCT_LCMOFF_WRITABLE.load(Ordering::Relaxed) {
+    let ours = CLABCCT_LCMOFF_UNLOCKED_ACTIVE.swap(false, Ordering::Relaxed);
+    if (ours || is_clabcct_unlocked(PATH_CLABCCT_LCMOFF)) && CLABCCT_LCMOFF_WRITABLE.load(Ordering::Relaxed) {
         let _ = write_sysfs_str(PATH_CLABCCT_LCMOFF, CLABCCT_LCMOFF_STOCK);
     }
 }
 
-fn sync_full_speed_charge_guard(online: bool, pc_online: bool, bypass: bool, temp_decic: i32, cap: i32) {
-    if !online || pc_online || bypass {
+fn sync_full_speed_charge_guard(online: bool, _pc_online: bool, bypass: bool, temp_decic: i32, cap: i32) {
+    if !online || bypass {
         THERMAL_THROTTLED.store(false, Ordering::Relaxed);
         restore_clabcct_stock();
         return;
@@ -172,7 +182,15 @@ fn sync_full_speed_charge_guard(online: bool, pc_online: bool, bypass: bool, tem
     }
     // Also unlock screen-off AP cooler (clabcct_lcmoff, 7-field format) below 45.0C TBAT / 95% SOC;
     // stock policy_enable=1 caps screen-off charging to 2000 mA.
-    if CLABCCT_LCMOFF_WRITABLE.load(Ordering::Relaxed) {
+    // Screen-off unlock needs the phone awake to see 45.0C, so no wakelock means stock limit.
+    let awake = fs::write(PATH_WAKE_LOCK, WAKE_LOCK_REQUEST).is_ok(); // no chmod on this node
+    if !awake {
+        log_info("wake_lock write failed; screen-off charging stays at stock limit");
+        if is_clabcct_unlocked(PATH_CLABCCT_LCMOFF) {
+            let _ = write_sysfs_str(PATH_CLABCCT_LCMOFF, CLABCCT_LCMOFF_STOCK);
+        }
+    }
+    if awake && CLABCCT_LCMOFF_WRITABLE.load(Ordering::Relaxed) {
         if let Ok(raw) = fs::read_to_string(PATH_CLABCCT_LCMOFF) {
             let needs_unlock = raw.lines().next().map(|l| l.trim().ends_with(" 1")).unwrap_or(false)
                 || raw.lines().nth(1).and_then(|l| l.trim().parse::<i32>().ok()).unwrap_or(0) < 5500;
@@ -448,7 +466,8 @@ fn read_snapshot_fresh() -> ChgSnapshot {
     if vol_mv <= 2500 {
         vol_mv = 4000;
     }
-    let temp = read_sysfs_i32(PATH_BAT_TEMP, 300);
+    // Unreadable sensor counts as hot, so limits are never unlocked blind.
+    let temp = read_sysfs_i32(PATH_BAT_TEMP, FULL_SPEED_STOP_TEMP_DECIC);
 
     let mut cur_ma = read_sysfs_i32(PATH_BAT_CURRENT, 0).abs();
     if cur_ma > 20_000 {
@@ -512,8 +531,8 @@ fn read_snapshot_fresh() -> ChgSnapshot {
 
     let is_pc_sdp = online && detect_pc_usb();
     // Strict 3-tier charging display (wall-only, never PC USB or bypass):
-    // < 20W -> 0 (Normal), 20..32W -> 1 (VOOC), >= 33W -> 3 (SuperVOOC)
-    let chg_tier = if !online || is_pc_sdp || bypass || live_watts < 20 {
+    // <= 20W -> 0 (Normal), 21..32W -> 1 (VOOC), >= 33W -> 3 (SuperVOOC)
+    let chg_tier = if !online || is_pc_sdp || bypass || live_watts <= 20 {
         0
     } else if live_watts >= 33 {
         3
@@ -700,7 +719,7 @@ fn build_json_update() -> String {
     let icon = s.chg_tier;
     let power = if s.online && !s.bypass { s.live_watts } else { 0 };
     // Always enable decimal ring while plugged in & charging (uiIconType still enforces 3-tier Normal/VOOC/SuperVOOC)
-    let fast = if s.chg_tier > 0 { 1 } else { 0 };
+    let fast = if s.online && !s.bypass { 1 } else { 0 };
     let rem_min = if s.online && !s.bypass && s.cap < 100 {
         let base_min = if s.fast_chg { 55 } else { 110 };
         (((100 - s.cap).max(1) * base_min) / 100).max(1)
@@ -736,7 +755,7 @@ fn build_exchange_mesg() -> String {
         1 => 1,
         _ => 0,
     };
-    let vooc_ing = if s.chg_tier > 0 { 1 } else { 0 };
+    let vooc_ing = if s.online && !s.bypass { 1 } else { 0 };
     let pps_ing = 0;
     let pps_pwr = 0;
     let usb_in = s.input_ma;
@@ -861,7 +880,7 @@ impl rsbinder::Remotable for ChargerBinderService {
             11 | 24 => {
                 // getBattVoocChgIng() / getFastCharge() -> 1 while charging from any source (keeps decimals alive on Slow/PC USB)
                 let s = get_snapshot();
-                reply_ok_i32(reply, if s.chg_tier > 0 { 1 } else { 0 })
+                reply_ok_i32(reply, if s.online && !s.bypass { 1 } else { 0 })
             }
             9 | 32 | 36 | 37 => {
                 // getBattShortIcOtpStatus / getPsyBatteryNotify / getPsyBatteryShortFeature / getPsyBatteryShortStatus
@@ -1019,14 +1038,15 @@ impl rsbinder::Remotable for ChargerBinderService {
 }
 
 fn main() {
-    log_info("OplusChargerV12 v12.24 (3-Tier <20W Normal / 20-32W VOOC / >=33W SuperVOOC + Always-On Watts/Decimals + 33W Thermal Guard + OTG Fix) starting");
+    log_info(concat!("OplusChargerV12 v", env!("CARGO_PKG_VERSION"), " (3-Tier <=20W Normal / 21-32W VOOC / >=33W SuperVOOC + Always-On Watts/Decimals + 33W Thermal Guard + OTG Fix) starting"));
     for &p in BYPASS_PATHS {
         let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o666));
     }
     set_bypass_state(false);
     std::thread::spawn(|| loop {
-        std::thread::sleep(Duration::from_secs(3));
-        let _ = read_snapshot_fresh();
+        // Fast while plugged (thermal guard needs it), slow on battery to cut wakeups.
+        let secs = if read_snapshot_fresh().online { 3 } else { 10 };
+        std::thread::sleep(Duration::from_secs(secs));
     });
     if let Err(e) = ProcessState::init_default() {
         log_info(&format!("binder init failed: {e:?}"));
