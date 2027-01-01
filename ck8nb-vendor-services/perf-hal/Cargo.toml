@@ -2,14 +2,20 @@
 name = "ck8nb-perf-hal"
 version = "2.4.3"
 edition = "2021"
+license = "Apache-2.0"
+description = "vendor.oplus.hardware.performance.IPerformance V4 AIDL HAL stub for CK8nB: live getHICpuLoading from /proc/stat, no CPU frequency limits"
 
 [[bin]]
 name = "vendor-oplus-performance-service"
 path = "src/main.rs"
 
 [dependencies]
-rsbinder = "0.13"
+rsbinder = { version = "0.13", features = ["android_16"] }
 libc = "0.2"
+log = "0.4"
+
+[build-dependencies]
+rsbinder-aidl = "=0.13.0"
 
 [profile.release]
 opt-level = "s"

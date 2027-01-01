@@ -1,13 +1,11 @@
-// FaceHAL/src/logging.rs
+// PerfHAL/src/logging.rs
 //
-// logcat output under the tag the stock HIDL HAL used ("OplusDpfHal"), so the
-// AIDL HAL's lines land in the same place anyone debugging face unlock looks.
-use std::os::raw::{c_char, c_int, c_void};
+// logcat output under the tag "OplusPerfHal". Logging is opt-in:
+// `persist.sys.perfhal.verbose=1` turns it on; stock ships quiet so a
+// chatty vendor HAL cannot trigger battery complaints.
+use std::os::raw::{c_char, c_int};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Once;
-
-static INIT: Once = Once::new();
-static VERBOSE: AtomicBool = AtomicBool::new(true);
 
 extern "C" {
     fn __android_log_print(prio: c_int, tag: *const c_char, fmt: *const c_char, ...) -> c_int;
@@ -17,11 +15,11 @@ extern "C" {
 const ANDROID_LOG_INFO: c_int = 4;
 const ANDROID_LOG_ERROR: c_int = 6;
 
-#[allow(dead_code)]
-pub const TAG: &[u8] = b"OplusDpfHal\0";
+static INIT: Once = Once::new();
+static VERBOSE: AtomicBool = AtomicBool::new(false);
 
-#[allow(dead_code)]
-const RSBINDER_TAG: &[u8] = b"OplusDpfRsb\0";
+pub const TAG: &[u8] = b"OplusPerfHal\0";
+const RSBINDER_TAG: &[u8] = b"OplusPerfRsb\0";
 
 pub fn get_prop(name: &[u8]) -> Option<String> {
     let mut value = vec![0u8; 92];
@@ -39,9 +37,7 @@ pub fn get_prop(name: &[u8]) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-/// Face HAL logging is opt-in: stock ships quiet, and a chatty vendor HAL that
-/// writes every frame is a battery complaint. `persist.sys.dpfhal.verbose=1`
-/// turns it on, mirroring how the stock HAL gates its own traces.
+/// Opt-in: `persist.sys.perfhal.verbose=1` enables logging; default false.
 pub fn verbose() -> bool {
     VERBOSE.load(Ordering::Relaxed)
 }
@@ -76,10 +72,9 @@ pub fn error(msg: &str) {
 }
 
 /// rsbinder routes parcel/dispatch failures through the `log` facade. Without a
-/// logger installed those messages are dropped, so a transaction that fails
-/// during unmarshal looks identical to one that never arrived. Forward them to
-/// logcat under a distinct tag so they are distinguishable from our own lines.
-#[allow(dead_code)]
+/// logger installed those messages are dropped, so a failed transaction looks
+/// identical to one that never arrived. Forward them to logcat under a distinct
+/// tag so they are distinguishable from our own lines.
 struct RsbinderLogger;
 
 impl log::Log for RsbinderLogger {
@@ -94,10 +89,8 @@ impl log::Log for RsbinderLogger {
     fn flush(&self) {}
 }
 
-#[allow(dead_code)]
 static RSBINDER_LOGGER: RsbinderLogger = RsbinderLogger;
 
-#[allow(dead_code)]
 fn rsbinder_log(msg: &str) {
     if let Ok(c) = std::ffi::CString::new(msg) {
         unsafe {
@@ -111,7 +104,6 @@ fn rsbinder_log(msg: &str) {
     }
 }
 
-#[allow(dead_code)]
 pub fn init_rsbinder_logger() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
@@ -120,16 +112,13 @@ pub fn init_rsbinder_logger() {
     });
 }
 
-/// Initialize verbose logging flag from system property once at startup.
+/// Initialize verbose flag from system property once at startup.
 pub fn init() {
     INIT.call_once(|| {
         let v = !matches!(
-            get_prop(b"persist.sys.dpfhal.verbose\0").as_deref(),
+            get_prop(b"persist.sys.perfhal.verbose\0").as_deref(),
             Some("0") | Some("false") | Some("n") | Some("off")
         );
         VERBOSE.store(v, Ordering::SeqCst);
     });
 }
-
-#[allow(dead_code)]
-pub type RawPtr = *mut c_void;
