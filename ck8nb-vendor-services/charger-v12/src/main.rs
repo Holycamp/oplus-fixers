@@ -98,7 +98,7 @@ const CLABCCT_UNLOCKED: &str = "65000 1000 200000 5 6000 6000";
 const CLABCCT_STOCK: &str = "51000 1000 200000 5 2000 0";
 const PATH_WAKE_LOCK: &str = "/sys/power/wake_lock";
 // Name + timeout in ns: expires by itself if the HAL dies or the charger is pulled.
-const WAKE_LOCK_REQUEST: &str = "ck8nb_charger 15000000000";
+const WAKE_LOCK_REQUEST: &str = "oplus_charger_guard 15000000000";
 const PATH_CLABCCT_LCMOFF: &str = "/proc/driver/thermal/clabcct_lcmoff";
 const CLABCCT_LCMOFF_UNLOCKED: &str = "0 65000 1000 200000 5 6000 6000";
 const CLABCCT_LCMOFF_STOCK: &str = "1 53000 1000 200000 5 2000 600";
@@ -151,8 +151,8 @@ fn restore_clabcct_stock() {
     }
 }
 
-fn sync_full_speed_charge_guard(online: bool, _pc_online: bool, bypass: bool, temp_decic: i32, cap: i32) {
-    if !online || bypass {
+fn sync_full_speed_charge_guard(online: bool, pc_online: bool, bypass: bool, temp_decic: i32, cap: i32) {
+    if !online || pc_online || bypass {
         THERMAL_THROTTLED.store(false, Ordering::Relaxed);
         restore_clabcct_stock();
         return;

@@ -836,7 +836,7 @@ dependencies = [
 
 [[package]]
 name = "touch-hal"
-version = "0.8.6"
+version = "1.0.9"
 dependencies = [
  "async-trait",
  "libc",
