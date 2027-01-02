@@ -1,0 +1,14 @@
+# Rust / Cargo build outputs
+target/
+
+# Unified CI staging & reports
+dist/
+build-reports/
+.onnx-cache/
+*.log
+
+# Option B decimal-hook CMake / DEX / third-party downloads
+ck8nb-vendor-services/charger-v12/decimal-hook/build-arm64/
+ck8nb-vendor-services/charger-v12/decimal-hook/build_dex/
+ck8nb-vendor-services/charger-v12/decimal-hook/generated/
+ck8nb-vendor-services/charger-v12/decimal-hook/third_party/

@@ -1,0 +1,90 @@
+name: Build & Verify All CK8nB HALs (v12.28.9)
+
+on:
+  push:
+    paths:
+      - "ck8nb-vendor-services/**"
+      - "build.sh"
+      - ".github/workflows/build-all.yml"
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Build target (all or single HAL)"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - charger-v12
+          - dpf-hal
+          - face-hal
+          - perf-hal
+          - touch-hal
+          - urcc-hal
+          - antidizzy-subhal
+
+concurrency:
+  group: build-all-hals-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.86.0"
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            ck8nb-vendor-services/charger-v12
+            ck8nb-vendor-services/dpf-hal
+            ck8nb-vendor-services/face-hal
+            ck8nb-vendor-services/perf-hal
+            ck8nb-vendor-services/touch-hal
+            ck8nb-vendor-services/urcc-hal
+          cache-all-crates: true
+
+      - name: Cache Face ONNX models
+        uses: actions/cache@v4
+        with:
+          path: .onnx-cache
+          key: ck8nb-face-onnx-v1
+
+      - name: Ensure xmllint is installed
+        run: command -v xmllint >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y libxml2-utils)
+
+      - name: Build all HALs & run ELF/VINTF/SELinux validation
+        shell: bash
+        run: |
+          chmod +x build.sh
+          set +e
+          ./build.sh "${{ inputs.target || 'all' }}" 2>&1 | tee build.log
+          rc=${PIPESTATUS[0]}
+          mkdir -p build-reports
+          cp -f build.log build-reports/BUILD_LOG.txt
+          exit "$rc"
+
+      - name: Upload 1-paste MIO-KITCHEN ZIP (vendor/ + system/ + selinux/)
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ck8nb-oplus-fixers-v12.28.9-ready-to-paste
+          path: dist/
+          if-no-files-found: error
+
+      - name: Upload build & ELF verification reports (always, even on failure)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ck8nb-build-reports-v12.28.9
+          path: build-reports/
+          if-no-files-found: warn
