@@ -33,7 +33,7 @@ with open("generated/bridge_dex.h", "w") as f:
 print(f"Generated bridge_dex.h ({len(data)} bytes)")
 PY
 
-# 2. Fetch prebuilt Android arm64-v8a static prefabs from Maven Central
+# 2. Fetch verified official Maven Central Android arm64-v8a prefabs
 DOBBY_AAR="third_party/dobby-1.2.aar"
 if [[ ! -f "$DOBBY_AAR" ]]; then
     curl -fsSL -o "$DOBBY_AAR" \
@@ -42,11 +42,9 @@ fi
 rm -rf third_party/dobby && mkdir -p third_party/dobby
 unzip -qo "$DOBBY_AAR" -d third_party/dobby
 
-LSPLANT_AAR="third_party/lsplant-standalone.aar"
+LSPLANT_AAR="third_party/lsplant-standalone-6.4.aar"
 if [[ ! -f "$LSPLANT_AAR" ]]; then
     curl -fsSL -o "$LSPLANT_AAR" \
-        "https://repo1.maven.org/maven2/io/github/canny1913/lsplant/lsplant-standalone/6.4-aliucord.5/lsplant-standalone-6.4-aliucord.5.aar" \
-    || curl -fsSL -o "$LSPLANT_AAR" \
         "https://repo1.maven.org/maven2/org/lsposed/lsplant/lsplant-standalone/6.4/lsplant-standalone-6.4.aar"
 fi
 rm -rf third_party/lsplant && mkdir -p third_party/lsplant
@@ -54,20 +52,15 @@ unzip -qo "$LSPLANT_AAR" -d third_party/lsplant
 
 DOBBY_LIB="$(find "$SCRIPT_DIR/third_party/dobby" -path '*arm64-v8a*' -name 'libdobby*.a' | head -n 1)"
 DOBBY_INC="$(dirname "$(find "$SCRIPT_DIR/third_party/dobby" -name 'dobby.h' | head -n 1)")"
-LSPLANT_LIB="$(find "$SCRIPT_DIR/third_party/lsplant" -path '*arm64-v8a*' -name 'liblsplant*.a' | head -n 1)"
-if [[ -z "$LSPLANT_LIB" ]]; then
-    LSPLANT_LIB="$(find "$SCRIPT_DIR/third_party/lsplant" -path '*arm64-v8a*' -name 'liblsplant*.so' | head -n 1)"
-fi
+LSPLANT_LIB="$(find "$SCRIPT_DIR/third_party/lsplant" -path '*arm64-v8a*' -name 'liblsplant*.so' | head -n 1)"
 LSPLANT_INC="$(dirname "$(find "$SCRIPT_DIR/third_party/lsplant" -name 'lsplant.hpp' | head -n 1)")"
 
 echo "DOBBY_LIB=$DOBBY_LIB"
-echo "DOBBY_INC=$DOBBY_INC"
 echo "LSPLANT_LIB=$LSPLANT_LIB"
-echo "LSPLANT_INC=$LSPLANT_INC"
 test -f "$DOBBY_LIB" && test -d "$DOBBY_INC"
 test -f "$LSPLANT_LIB" && test -d "$LSPLANT_INC"
 
-# 3. Build liboplus_decimal_hook.so (arm64-v8a, static C++ runtime, 16KB page aligned)
+# 3. Build liboplus_decimal_hook.so + stage matching liblsplant.so
 rm -rf build-arm64
 cmake -B build-arm64 -G Ninja \
     -DCMAKE_TOOLCHAIN_FILE="$NDK_ROOT/build/cmake/android.toolchain.cmake" \
@@ -83,6 +76,7 @@ cmake -B build-arm64 -G Ninja \
 
 cmake --build build-arm64 --target oplus_decimal_hook -j"$(nproc)"
 "$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded build-arm64/liboplus_decimal_hook.so
-"$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -h -d build-arm64/liboplus_decimal_hook.so
-sha256sum build-arm64/liboplus_decimal_hook.so > build-arm64/liboplus_decimal_hook.so.sha256
-echo "Built: $SCRIPT_DIR/build-arm64/liboplus_decimal_hook.so"
+cp "$LSPLANT_LIB" build-arm64/liblsplant.so
+"$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -d build-arm64/liboplus_decimal_hook.so | grep NEEDED
+"$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -d build-arm64/liblsplant.so | grep NEEDED
+sha256sum build-arm64/liboplus_decimal_hook.so build-arm64/liblsplant.so > build-arm64/option_b.sha256
