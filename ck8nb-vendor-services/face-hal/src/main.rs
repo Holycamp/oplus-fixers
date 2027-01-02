@@ -204,7 +204,7 @@ impl ISession for FaceSession {
         ));
         release_active_camera();
         let stop = Arc::new(AtomicBool::new(false));
-        *ACTIVE_STOP.lock().unwrap() = Some(stop.clone());
+        *ACTIVE_STOP.lock().unwrap_or_else(|e| e.into_inner()) = Some(stop.clone());
 
         if !init_neural_models() {
             log_err("enroll aborted: /vendor/etc/face_models/sface.onnx not loaded");
@@ -244,7 +244,7 @@ impl ISession for FaceSession {
                     return;
                 }
                 let now = Instant::now();
-                let mut ls = last_sample_cb.lock().unwrap();
+                let mut ls = last_sample_cb.lock().unwrap_or_else(|e| e.into_inner());
                 if now.duration_since(*ls) < Duration::from_millis(220) {
                     return;
                 }
@@ -283,7 +283,7 @@ impl ISession for FaceSession {
                         dup_hits_cb.store(0, Ordering::SeqCst);
 
                         let since_last = now.duration_since(*ls);
-                        let mut vec = samples_cb.lock().unwrap();
+                        let mut vec = samples_cb.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(first) = vec.first() {
                             let sim_first = cosine_similarity(&emb, first);
                             if sim_first < 0.45 {
@@ -335,7 +335,7 @@ impl ISession for FaceSession {
                     }
                     other => {
                         drop(ls);
-                        let mut lh = last_hint_cb.lock().unwrap();
+                        let mut lh = last_hint_cb.lock().unwrap_or_else(|e| e.into_inner());
                         if now.duration_since(*lh) >= Duration::from_millis(450) {
                             *lh = now;
                             if let DetectResult::Spoof(p) = other {
@@ -358,7 +358,7 @@ impl ISession for FaceSession {
 
         match cam_res {
             Ok(cam) => {
-                *ACTIVE_CAM.lock().unwrap() = Some(cam);
+                *ACTIVE_CAM.lock().unwrap_or_else(|e| e.into_inner()) = Some(cam);
                 std::thread::spawn(move || {
                     let start = Instant::now();
                     while !stop_bg.load(Ordering::Relaxed)
@@ -402,7 +402,7 @@ impl ISession for FaceSession {
         log_info(&format!("ISession::authenticate user={} op={operationId}", self.user_id));
         release_active_camera();
         let stop = Arc::new(AtomicBool::new(false));
-        *ACTIVE_STOP.lock().unwrap() = Some(stop.clone());
+        *ACTIVE_STOP.lock().unwrap_or_else(|e| e.into_inner()) = Some(stop.clone());
 
         if !init_neural_models() {
             let _ = self.cb.onError(FaceError::HW_UNAVAILABLE, 0);
@@ -435,7 +435,7 @@ impl ISession for FaceSession {
                     return;
                 }
                 let now = Instant::now();
-                let mut lc = last_check_cb.lock().unwrap();
+                let mut lc = last_check_cb.lock().unwrap_or_else(|e| e.into_inner());
                 if now.duration_since(*lc) < Duration::from_millis(80) {
                     return;
                 }
@@ -481,7 +481,7 @@ impl ISession for FaceSession {
 
         match cam_res {
             Ok(cam) => {
-                *ACTIVE_CAM.lock().unwrap() = Some(cam);
+                *ACTIVE_CAM.lock().unwrap_or_else(|e| e.into_inner()) = Some(cam);
                 std::thread::spawn(move || {
                     let start = Instant::now();
                     while !stop_bg.load(Ordering::Relaxed)

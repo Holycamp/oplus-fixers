@@ -41,8 +41,9 @@ fn already_mounted(path: &str) -> bool {
 }
 
 fn copy_selinux(src: &str, dst: &str) {
-    let (s, d) = (CString::new(src).unwrap(), CString::new(dst).unwrap());
-    let name = CString::new("security.selinux").unwrap();
+    let (Ok(s), Ok(d), Ok(name)) = (CString::new(src), CString::new(dst), CString::new("security.selinux")) else {
+        return;
+    };
     let mut buf = [0u8; 256];
     unsafe {
         let n = libc::getxattr(s.as_ptr(), name.as_ptr(), buf.as_mut_ptr() as *mut _, buf.len());
@@ -81,7 +82,9 @@ fn patch_one(lib: &str) -> bool {
     use std::os::unix::fs::PermissionsExt;
     let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644));
     copy_selinux(lib, &tmp);
-    let (s, t) = (CString::new(tmp.clone()).unwrap(), CString::new(lib).unwrap());
+    let (Ok(s), Ok(t)) = (CString::new(tmp.clone()), CString::new(lib)) else {
+        return false;
+    };
     let rc = unsafe { libc::mount(s.as_ptr(), t.as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null()) };
     if rc != 0 {
         logging::error(&format!("gfpatch: bind mount over {lib} failed: {}", std::io::Error::last_os_error()));
