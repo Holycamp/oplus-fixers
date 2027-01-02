@@ -24,34 +24,30 @@ javac --release 11 -d build_dex bridge/Bridge.java
 python3 - << 'PY'
 data = open("build_dex/classes.dex", "rb").read()
 with open("generated/bridge_dex.h", "w") as f:
-    f.write("#pragma once
-#include <cstddef>
-namespace oplus_decimal {
-")
-    f.write("static const unsigned char kBridgeDex[] = {
-")
+    f.write("#pragma once\n#include <cstddef>\nnamespace oplus_decimal {\n")
+    f.write("static const unsigned char kBridgeDex[] = {\n")
     for i in range(0, len(data), 16):
-        f.write("  " + ", ".join(f"0x{b:02x}" for b in data[i:i+16]) + ",
-")
-    f.write(f"}};
-static constexpr std::size_t kBridgeDexLen = {len(data)};
-")
-    f.write("} // namespace oplus_decimal
-")
+        f.write("  " + ", ".join(f"0x{b:02x}" for b in data[i:i+16]) + ",\n")
+    f.write(f"}};\nstatic constexpr std::size_t kBridgeDexLen = {len(data)};\n")
+    f.write("} // namespace oplus_decimal\n")
 print(f"Generated bridge_dex.h ({len(data)} bytes)")
 PY
 
-# 2. Fetch prebuilt Android arm64-v8a static prefabs from Maven Central (zero Mach-O ASM / C++20 module issues)
+# 2. Fetch prebuilt Android arm64-v8a static prefabs from Maven Central
 DOBBY_AAR="third_party/dobby-1.2.aar"
 if [[ ! -f "$DOBBY_AAR" ]]; then
-    curl -fsSL -o "$DOBBY_AAR"         "https://repo1.maven.org/maven2/io/github/vvb2060/ndk/dobby/1.2/dobby-1.2.aar"
+    curl -fsSL -o "$DOBBY_AAR" \
+        "https://repo1.maven.org/maven2/io/github/vvb2060/ndk/dobby/1.2/dobby-1.2.aar"
 fi
 rm -rf third_party/dobby && mkdir -p third_party/dobby
 unzip -qo "$DOBBY_AAR" -d third_party/dobby
 
 LSPLANT_AAR="third_party/lsplant-standalone.aar"
 if [[ ! -f "$LSPLANT_AAR" ]]; then
-    curl -fsSL -o "$LSPLANT_AAR"         "https://repo1.maven.org/maven2/io/github/canny1913/lsplant/lsplant-standalone/6.4-aliucord.5/lsplant-standalone-6.4-aliucord.5.aar"     || curl -fsSL -o "$LSPLANT_AAR"         "https://repo1.maven.org/maven2/org/lsposed/lsplant/lsplant-standalone/6.4/lsplant-standalone-6.4.aar"
+    curl -fsSL -o "$LSPLANT_AAR" \
+        "https://repo1.maven.org/maven2/io/github/canny1913/lsplant/lsplant-standalone/6.4-aliucord.5/lsplant-standalone-6.4-aliucord.5.aar" \
+    || curl -fsSL -o "$LSPLANT_AAR" \
+        "https://repo1.maven.org/maven2/org/lsposed/lsplant/lsplant-standalone/6.4/lsplant-standalone-6.4.aar"
 fi
 rm -rf third_party/lsplant && mkdir -p third_party/lsplant
 unzip -qo "$LSPLANT_AAR" -d third_party/lsplant
@@ -73,7 +69,17 @@ test -f "$LSPLANT_LIB" && test -d "$LSPLANT_INC"
 
 # 3. Build liboplus_decimal_hook.so (arm64-v8a, static C++ runtime, 16KB page aligned)
 rm -rf build-arm64
-cmake -B build-arm64 -G Ninja     -DCMAKE_TOOLCHAIN_FILE="$NDK_ROOT/build/cmake/android.toolchain.cmake"     -DANDROID_ABI=arm64-v8a     -DANDROID_PLATFORM=android-34     -DANDROID_STL=c++_static     -DCMAKE_BUILD_TYPE=Release     -DCMAKE_CXX_FLAGS="-I${SCRIPT_DIR}/generated"     -DDOBBY_LIB="$DOBBY_LIB"     -DDOBBY_INCLUDE_DIR="$DOBBY_INC"     -DLSPLANT_LIB="$LSPLANT_LIB"     -DLSPLANT_INCLUDE_DIR="$LSPLANT_INC"
+cmake -B build-arm64 -G Ninja \
+    -DCMAKE_TOOLCHAIN_FILE="$NDK_ROOT/build/cmake/android.toolchain.cmake" \
+    -DANDROID_ABI=arm64-v8a \
+    -DANDROID_PLATFORM=android-34 \
+    -DANDROID_STL=c++_static \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_CXX_FLAGS="-I${SCRIPT_DIR}/generated" \
+    -DDOBBY_LIB="$DOBBY_LIB" \
+    -DDOBBY_INCLUDE_DIR="$DOBBY_INC" \
+    -DLSPLANT_LIB="$LSPLANT_LIB" \
+    -DLSPLANT_INCLUDE_DIR="$LSPLANT_INC"
 
 cmake --build build-arm64 --target oplus_decimal_hook -j"$(nproc)"
 "$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded build-arm64/liboplus_decimal_hook.so
