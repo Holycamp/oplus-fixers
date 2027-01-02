@@ -277,7 +277,7 @@ impl rsbinder::Remotable for UrccService {
             TX_URCC_RES_STATE_REQUEST => dispatch_res_state_request(data, reply),
             TX_URCC_PROPERTY_GET => {
                 reply.write(&0i32)?;
-                reply.write("")?;
+                reply.write("0")?;
                 Ok(())
             }
             c if (FIRST_CALL_TRANSACTION..=LAST_USER_TX).contains(&c) => {
@@ -295,7 +295,7 @@ impl rsbinder::Remotable for UrccService {
 }
 
 fn main() {
-    log_info("OplusUrccHal (IUrcc V1 v3.2.1 lazy smoothed GPU %) starting");
+    log_info("OplusUrccHal (IUrcc V1 v3.2.2 boot-fix GPU %) starting");
     if let Err(e) = ProcessState::init_default() {
         log_info(&format!("binder init failed: {e:?}"));
         std::process::exit(1);
