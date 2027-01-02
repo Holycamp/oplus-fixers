@@ -209,7 +209,7 @@ fn dispatch_res_state_request(data: &mut Parcel, reply: &mut Parcel) -> BinderRe
 
     let mut results: Vec<(i32, String, String, String)> = Vec::new();
     if reqs.is_empty() {
-        let val = gpu_pct.map(|p| format!("{p}%")).unwrap_or_default();
+        let val = gpu_pct.map(|p| format!("{p}%")).unwrap_or_else(|| "0%".to_string());
         results.push((
             RES_GPU_BUSY_PERCENTAGE,
             val,
@@ -222,13 +222,13 @@ fn dispatch_res_state_request(data: &mut Parcel, reply: &mut Parcel) -> BinderRe
                 let val = read_sysfs_bounded(&res_path);
                 results.push((res_id, val, "0".to_string(), res_path));
             } else if res_id == RES_GPU_BUSY_PERCENTAGE {
-                let val = gpu_pct.map(|p| format!("{p}%")).unwrap_or_default();
+                let val = gpu_pct.map(|p| format!("{p}%")).unwrap_or_else(|| "0%".to_string());
                 results.push((res_id, val, "0".to_string(), String::new()));
             } else if res_id == RES_GPU_MEASURE_LOADING {
-                let val = gpu_pct.map(|p| format!("{p}")).unwrap_or_default();
+                let val = gpu_pct.map(|p| format!("{p}")).unwrap_or_else(|| "0".to_string());
                 results.push((res_id, val, "0".to_string(), String::new()));
             } else {
-                results.push((res_id, String::new(), "0".to_string(), String::new()));
+                results.push((res_id, "0".to_string(), "0".to_string(), String::new()));
             }
         }
     }
@@ -295,7 +295,7 @@ impl rsbinder::Remotable for UrccService {
 }
 
 fn main() {
-    log_info("OplusUrccHal (IUrcc V1 v3.2 lazy smoothed GPU %) starting");
+    log_info("OplusUrccHal (IUrcc V1 v3.2.1 lazy smoothed GPU %) starting");
     if let Err(e) = ProcessState::init_default() {
         log_info(&format!("binder init failed: {e:?}"));
         std::process::exit(1);
@@ -328,11 +328,18 @@ fn read_sysfs_bounded(path: &str) -> String {
         "/proc/meminfo",
     ];
     if path.contains("..") || path.contains('\0') || !ALLOWED_PREFIXES.iter().any(|p| path.starts_with(p)) {
-        return String::new();
+        return "0".to_string();
     }
     let mut buf = String::new();
     match std::fs::File::open(path).and_then(|f| f.take(4096).read_to_string(&mut buf)) {
-        Ok(_) => buf.trim().to_string(),
-        Err(_) => String::new(),
+        Ok(_) => {
+            let trimmed = buf.trim();
+            if trimmed.is_empty() {
+                "0".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        }
+        Err(_) => "0".to_string(),
     }
 }

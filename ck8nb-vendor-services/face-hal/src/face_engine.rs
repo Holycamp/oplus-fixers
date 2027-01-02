@@ -84,7 +84,7 @@ pub fn init_neural_models() -> bool {
         log_info(&format!("loading MiniFASNetV2 liveness model from {LIVENESS_MODEL_PATH}..."));
         let res = tract_onnx::onnx()
             .model_for_path(LIVENESS_MODEL_PATH)
-            .and_then(|m| m.with_input_fact(0, f32::fact([1, 3, 80, 80]).into()))
+            .and_then(|m| m.with_input_fact(0, f32::fact([1, 80, 80, 3]).into()))
             .and_then(|m| m.into_optimized())
             .and_then(|m| m.into_runnable());
         match res {
@@ -303,21 +303,20 @@ fn run_liveness(frame: &YuvFrame, b: FaceBox) -> Option<f32> {
     let bw = (lx1 - lx0).max(1.0);
     let bh = (ly1 - ly0).max(1.0);
 
-    let plane = M * M;
-    let mut bgr = vec![0f32; 3 * plane];
+    let mut bgr = vec![0f32; M * M * 3];
     for j in 0..M {
         let uy = (ly0 + ((j as f32 + 0.5) * bh) / M as f32).min((b.uh - 1) as f32) as usize;
         for i in 0..M {
             let ux = (lx0 + ((i as f32 + 0.5) * bw) / M as f32).min((b.uw - 1) as f32) as usize;
             let (bl, g, r, _) = sample_upright_bgr(frame, ux, uy);
-            let idx = j * M + i;
-            bgr[idx] = bl;
-            bgr[plane + idx] = g;
-            bgr[2 * plane + idx] = r;
+            let base = (j * M + i) * 3;
+            bgr[base] = bl;
+            bgr[base + 1] = g;
+            bgr[base + 2] = r;
         }
     }
 
-    let tensor = Tensor::from_shape(&[1, 3, M, M], &bgr).ok()?;
+    let tensor = Tensor::from_shape(&[1, M, M, 3], &bgr).ok()?;
     let outputs = plan.run(tvec!(tensor.into())).ok()?;
     let view = outputs[0].to_plain_array_view::<f32>().ok()?;
     let slice: Vec<f32> = view.iter().copied().take(3).collect();
