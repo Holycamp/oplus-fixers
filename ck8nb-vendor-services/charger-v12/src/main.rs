@@ -110,7 +110,6 @@ const PATH_TRAN_OTG_CTL: &str = "/sys/devices/platform/odm/odm:tran_battery/OTG_
 const PATH_TYPEC_POWER_ROLE: &str = "/sys/class/typec/port0/power_role";
 const PATH_TRAN_SET_CURRENT: &str = "/sys/devices/platform/odm/odm:tran_battery/tran_set_current";
 
-const PATH_TRAN_UI_SOC: &str = "/sys/class/power_supply/tran-auto-test/ui_soc";
 const PATH_TRAN_VBUS: &str = "/sys/class/power_supply/tran-auto-test/vbus";
 const PATH_TRAN_IBUS: &str = "/sys/class/power_supply/tran-auto-test/ibus";
 const PATH_TRAN_VTA: &str = "/sys/class/power_supply/tran-auto-test/vta_measure";

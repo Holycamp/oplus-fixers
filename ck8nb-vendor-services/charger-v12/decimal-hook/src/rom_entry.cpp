@@ -1,8 +1,8 @@
 #include "decimal_hook_core.h"
 
 #include <android/log.h>
-#include <bytehook.h>
 #include <dlfcn.h>
+#include <dobby.h>
 #include <fcntl.h>
 #include <jni.h>
 #include <unistd.h>
@@ -15,7 +15,11 @@
 
 namespace {
 
-bytehook_stub_t g_selinux_stub = nullptr;
+using SelinuxSetContextFn = int (*)(uid_t, int, const char*, const char*);
+using GetCreatedJavaVmsFn = jint (*)(JavaVM**, jsize, jsize*);
+
+void* g_selinux_target = nullptr;
+SelinuxSetContextFn g_orig_selinux_setcontext = nullptr;
 std::atomic<bool> g_installed_in_child{false};
 
 bool IsZygoteProcess() {
@@ -37,20 +41,17 @@ bool IsZygoteProcess() {
     return false;
 }
 
-using SelinuxSetContextFn = int (*)(uid_t, int, const char*, const char*);
-using GetCreatedJavaVmsFn = jint (*)(JavaVM**, jsize, jsize*);
-
 int HookedSelinuxAndroidSetContext(uid_t uid, int is_system_server,
                                    const char* seinfo, const char* pkgname) {
-    BYTEHOOK_STACK_SCOPE();
-
     // Always execute real SELinux domain transition first
-    int rc = BYTEHOOK_CALL_PREV(HookedSelinuxAndroidSetContext, uid, is_system_server, seinfo, pkgname);
+    int rc = g_orig_selinux_setcontext
+                 ? g_orig_selinux_setcontext(uid, is_system_server, seinfo, pkgname)
+                 : -1;
 
     // Unhook immediately in every forked child so unrelated processes have zero overhead
-    if (g_selinux_stub) {
-        bytehook_unhook(g_selinux_stub);
-        g_selinux_stub = nullptr;
+    if (g_selinux_target) {
+        DobbyDestroy(g_selinux_target);
+        g_selinux_target = nullptr;
     }
 
     // Strict process filter: ONLY com.android.systemui
@@ -97,22 +98,19 @@ void OplusDecimalRomInit() {
     if (!IsZygoteProcess()) {
         return;
     }
-    if (bytehook_init(BYTEHOOK_MODE_AUTOMATIC, false) != BYTEHOOK_STATUS_CODE_OK) {
-        LOGW("bytehook_init failed; running unmodified");
+    void* sym = dlsym(RTLD_DEFAULT, "selinux_android_setcontext");
+    if (!sym) {
+        LOGW("selinux_android_setcontext not found; running unmodified");
         return;
     }
-    g_selinux_stub = bytehook_hook_single(
-        "libandroid_runtime.so",
-        nullptr,
-        "selinux_android_setcontext",
-        reinterpret_cast<void*>(HookedSelinuxAndroidSetContext),
-        nullptr,
-        nullptr);
-    if (!g_selinux_stub) {
+    void* orig = nullptr;
+    if (DobbyHook(sym, reinterpret_cast<void*>(HookedSelinuxAndroidSetContext), &orig) != 0 || !orig) {
         LOGW("Failed to hook selinux_android_setcontext; running unmodified");
-    } else {
-        LOGI("Armed Zygote64 DT_NEEDED SystemUI-only specialization hook");
+        return;
     }
+    g_selinux_target = sym;
+    g_orig_selinux_setcontext = reinterpret_cast<SelinuxSetContextFn>(orig);
+    LOGI("Armed Zygote64 DT_NEEDED SystemUI-only specialization hook");
 }
 
 }  // namespace
