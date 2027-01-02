@@ -1,15 +1,13 @@
-// touch-hal/src/logging.rs
+// FaceHAL/src/logging.rs
 //
-// logcat output under the tag the stock touch HAL used ("OplusTouchHal"), so
-// this AIDL HAL's lines land in the same place anyone debugging touch gestures
-// looks. Logging is opt-in: `persist.sys.touchhal.verbose=1` turns it on;
-// stock ships quiet, and a chatty vendor HAL is a battery complaint.
+// logcat output under the tag the stock HIDL HAL used ("OplusTouchHal"), so the
+// AIDL HAL's lines land in the same place anyone debugging face unlock looks.
 use std::os::raw::{c_char, c_int, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Once;
 
 static INIT: Once = Once::new();
-static VERBOSE: AtomicBool = AtomicBool::new(false);
+static VERBOSE: AtomicBool = AtomicBool::new(true);
 
 extern "C" {
     fn __android_log_print(prio: c_int, tag: *const c_char, fmt: *const c_char, ...) -> c_int;
@@ -41,9 +39,9 @@ pub fn get_prop(name: &[u8]) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-/// Touch HAL logging is opt-in: stock ships quiet. `persist.sys.touchhal.verbose=1`
-/// turns it on, mirroring how the stock HAL gates its own traces. Defaults to
-/// off when the property is unset (the old default-on behavior was the bug).
+/// Face HAL logging is opt-in: stock ships quiet, and a chatty vendor HAL that
+/// writes every frame is a battery complaint. `persist.sys.touchhal.verbose=1`
+/// turns it on, mirroring how the stock HAL gates its own traces.
 pub fn verbose() -> bool {
     VERBOSE.load(Ordering::Relaxed)
 }
@@ -125,9 +123,9 @@ pub fn init_rsbinder_logger() {
 /// Initialize verbose logging flag from system property once at startup.
 pub fn init() {
     INIT.call_once(|| {
-        let v = matches!(
+        let v = !matches!(
             get_prop(b"persist.sys.touchhal.verbose\0").as_deref(),
-            Some("1") | Some("true") | Some("y") | Some("on")
+            Some("0") | Some("false") | Some("n") | Some("off")
         );
         VERBOSE.store(v, Ordering::SeqCst);
     });
