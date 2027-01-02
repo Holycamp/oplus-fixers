@@ -141,10 +141,17 @@ fn is_clabcct_unlocked(path: &str) -> bool {
 }
 
 // Vendor values we overwrote while lifting, put back when the guard hands control back.
-static SAVED_TRAN_CURRENT: Mutex<Option<String>> = Mutex::new(None);
+static SAVED_TRAN_CURRENT: Mutex<Option<(String, String)>> = Mutex::new(None);
 static SAVED_BCC: Mutex<Option<i32>> = Mutex::new(None);
 static GUARD_LOCK: Mutex<()> = Mutex::new(());
-const TRAN_CURRENT_LIFTED: &str = "6000000,6000000";
+const TRAN_CURRENT_LADDER: &[(&str, i32)] = &[
+    ("6000000,6000000", 6_000_000),
+    ("5500000,3000000", 5_500_000),
+    ("5000000,3000000", 5_000_000),
+    ("4500000,3000000", 4_500_000),
+    ("4000000,3000000", 4_000_000),
+    ("3500000,3000000", 3_500_000),
+];
 const BCC_LIFTED: &str = "6000";
 
 // A single failed write stops retries (keeps logcat quiet), but only until the next unplug.
@@ -179,11 +186,11 @@ fn restore_current_caps() {
             let _ = write_sysfs_str(path, &prev);
         }
     }
-    if let Some(prev) = SAVED_TRAN_CURRENT.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        let ours = fs::read_to_string(PATH_TRAN_SET_CURRENT)
-            .map(|v| v.trim().starts_with("6000000"))
+    if let Some((prev, ours)) = SAVED_TRAN_CURRENT.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let is_ours = fs::read_to_string(PATH_TRAN_SET_CURRENT)
+            .map(|v| v.trim() == ours.as_str())
             .unwrap_or(false);
-        if ours {
+        if is_ours {
             let _ = write_sysfs_str(PATH_TRAN_SET_CURRENT, &prev);
         }
     }
@@ -285,25 +292,52 @@ fn sync_full_speed_charge_guard(online: bool, pc_online: bool, bypass: bool, tem
             }
         }
     }
-    // Clear Transsion tran_set_current thermal cap (e.g. "1700000,2100000") below 45C / 95% SOC;
-    // disable further writes if kernel rejects with EINVAL so logcat stays silent.
+    // Clear Transsion tran_set_current thermal cap (e.g. "3000000,2100000") below 45C / 95% SOC
+    // using a descending fallback ladder so kernel EINVAL on 6A still unlocks the highest valid cap.
     if TRAN_CURRENT_WRITABLE.load(Ordering::Relaxed) {
         if let Ok(raw) = fs::read_to_string(PATH_TRAN_SET_CURRENT) {
-            let first_ua = raw
-                .trim()
+            let trimmed = raw.trim();
+            let first_ua = trimmed
                 .split(',')
                 .next()
                 .and_then(|v| v.trim().parse::<i32>().ok())
                 .unwrap_or(0);
-            if first_ua > 0 && first_ua < 5_500_000 {
-                let ok = write_sysfs_str(PATH_TRAN_SET_CURRENT, TRAN_CURRENT_LIFTED);
-                if ok {
-                    *SAVED_TRAN_CURRENT.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some(raw.trim().to_string());
+            let already_ours = SAVED_TRAN_CURRENT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|(_, ours)| ours.as_str() == trimmed)
+                .unwrap_or(false);
+            if first_ua > 0 && first_ua < 5_500_000 && !already_ours {
+                let mut applied: Option<String> = None;
+                for &(cand, cand_ua) in TRAN_CURRENT_LADDER {
+                    if cand_ua <= first_ua {
+                        break;
+                    }
+                    if write_sysfs_str(PATH_TRAN_SET_CURRENT, cand) {
+                        let actual = fs::read_to_string(PATH_TRAN_SET_CURRENT)
+                            .ok()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| cand.to_string());
+                        if actual != trimmed {
+                            applied = Some(actual);
+                            break;
+                        }
+                    }
+                }
+                if let Some(actual) = applied {
+                    let mut slot = SAVED_TRAN_CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+                    if slot.is_none() {
+                        *slot = Some((trimmed.to_string(), actual.clone()));
+                    } else if let Some(entry) = slot.as_mut() {
+                        entry.1 = actual.clone();
+                    }
+                    log_info(&format!("tran_set_current lift ({trimmed} -> {actual}) ok=true"));
                 } else {
                     TRAN_CURRENT_WRITABLE.store(false, Ordering::Relaxed);
+                    log_info(&format!("tran_set_current lift ({trimmed}) ok=false"));
                 }
-                log_info(&format!("tran_set_current lift ({first_ua} -> 6000000,6000000) ok={ok}"));
             }
         }
     }

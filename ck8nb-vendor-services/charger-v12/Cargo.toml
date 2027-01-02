@@ -1,6 +1,6 @@
 [package]
 name = "vendor-oplus-charger-v12"
-version = "12.27.14"
+version = "12.27.15"
 edition = "2021"
 
 [[bin]]
