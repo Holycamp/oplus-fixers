@@ -10,6 +10,7 @@ use rsbinder::{
     TransactionCode, FIRST_CALL_TRANSACTION,
 };
 use std::ffi::CString;
+use std::io::Read;
 use std::io::Write;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -71,29 +72,39 @@ fn log_info(msg: &str) {
 }
 
 fn read_proc_stat_totals() -> Option<(u64, u64)> {
-    let text = std::fs::read_to_string("/proc/stat").ok()?;
+    let mut f = std::fs::File::open("/proc/stat").ok()?;
+    let mut buf = [0u8; 512];
+    let n = f.read(&mut buf).ok()?;
+    if !buf[..n].contains(&b'\n') && n == buf.len() {
+        return None;
+    }
+    let text = std::str::from_utf8(&buf[..n]).ok()?;
     let line = text.lines().next()?;
     if !line.starts_with("cpu ") {
         return None;
     }
-    let vals: Vec<u64> = line
-        .split_whitespace()
-        .skip(1)
-        .filter_map(|s| s.parse::<u64>().ok())
-        .collect();
-    if vals.len() < 4 {
+    let mut total: u64 = 0;
+    let mut idle: u64 = 0;
+    let mut count: usize = 0;
+    for tok in line.split_whitespace().skip(1) {
+        if let Ok(v) = tok.parse::<u64>() {
+            if count == 3 || count == 4 {
+                idle = idle.saturating_add(v);
+            }
+            total = total.saturating_add(v);
+            count += 1;
+        }
+    }
+    if count < 4 {
         return None;
     }
-    // idle = idle + iowait
-    let idle = vals[3].saturating_add(vals.get(4).copied().unwrap_or(0));
-    let total: u64 = vals.iter().sum();
     Some((total, idle))
 }
 
 fn live_cpu_loading_string() -> String {
     let mut st = CPU_STATE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(ts) = st.last_sample {
-        if ts.elapsed() < Duration::from_millis(1000) && !st.last_out.is_empty() {
+        if ts.elapsed() < Duration::from_millis(2000) && !st.last_out.is_empty() {
             return st.last_out.clone();
         }
     }

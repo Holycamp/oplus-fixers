@@ -16,6 +16,7 @@
 #include <errno.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -185,6 +186,9 @@ typedef struct wrapper_poll_device {
     bool fw_accel_active;
     bool fw_gyro_active;
     bool fw_light_active;
+
+    /* Lock-free fast-path flag: true iff any virtual sensor/flush is active */
+    atomic_bool any_virtual_active;
 
     /* Virtual sensor activation state */
     bool car_scene_active;
@@ -418,7 +422,16 @@ static int wrap_set_operation_mode(unsigned int mode) {
 
 /* ---- Device Callbacks ---- */
 
+static inline void update_virtual_active_locked(wrapper_poll_device_t* w) {
+    bool active = w->car_scene_active || w->car_motion_active || w->cct_active ||
+                  w->shaking_active || w->pending_scene_emit || w->pending_cct_emit ||
+                  w->pending_flush_scene > 0 || w->pending_flush_motion > 0 ||
+                  w->pending_flush_cct > 0 || w->pending_flush_shaking > 0;
+    atomic_store_explicit(&w->any_virtual_active, active, memory_order_release);
+}
+
 static void sync_hw_sensors_locked(wrapper_poll_device_t* w) {
+    update_virtual_active_locked(w);
     if (!w->real_dev || !w->real_dev->activate) return;
     bool need_imu = w->car_scene_active || w->car_motion_active;
     bool need_accel = need_imu || w->shaking_active;
@@ -562,24 +575,28 @@ static int wrap_flush(sensors_poll_device_1_t* dev, int sensor_handle) {
     if (sensor_handle == g_car_scene_handle) {
         pthread_mutex_lock(&g_lock);
         w->pending_flush_scene++;
+        update_virtual_active_locked(w);
         pthread_mutex_unlock(&g_lock);
         return 0;
     }
     if (sensor_handle == g_car_motion_handle) {
         pthread_mutex_lock(&g_lock);
         w->pending_flush_motion++;
+        update_virtual_active_locked(w);
         pthread_mutex_unlock(&g_lock);
         return 0;
     }
     if (sensor_handle == g_cct_handle) {
         pthread_mutex_lock(&g_lock);
         w->pending_flush_cct++;
+        update_virtual_active_locked(w);
         pthread_mutex_unlock(&g_lock);
         return 0;
     }
     if (sensor_handle == g_shaking_handle) {
         pthread_mutex_lock(&g_lock);
         w->pending_flush_shaking++;
+        update_virtual_active_locked(w);
         pthread_mutex_unlock(&g_lock);
         return 0;
     }
@@ -637,30 +654,17 @@ static int wrap_poll(sensors_poll_device_1_t* dev, sensors_event_t* data, int co
     wrapper_poll_device_t* w = (wrapper_poll_device_t*)dev;
     if (count <= 0 || !data) return -EINVAL;
 
-    /* Reserve tail slots for synthesized virtual events when buffer allows */
-    int reserve = (count >= 8) ? 4 : ((count >= 6) ? 3 : ((count >= 4) ? 2 : 0));
+    /* Lock-free check before poll (avoid reserving tail slots when inactive) AND after poll
+     * (so activation/flush occurring while blocked in real_dev->poll is handled immediately). */
+    bool inactive_before = !atomic_load_explicit(&w->any_virtual_active, memory_order_acquire);
+    int reserve = inactive_before ? 0 : ((count >= 8) ? 4 : ((count >= 6) ? 3 : ((count >= 4) ? 2 : 0)));
     int n = w->real_dev->poll(w->real_dev, data, count - reserve);
     if (n < 0) return n;
+    if (!atomic_load_explicit(&w->any_virtual_active, memory_order_acquire)) {
+        return n;
+    }
 
     pthread_mutex_lock(&g_lock);
-
-    /* Always track latest real LIGHT reading passively (zero overhead) */
-    bool have_light = false;
-    int64_t light_ts = 0;
-    for (int i = 0; i < n; i++) {
-        if (data[i].type == SENSOR_TYPE_LIGHT) {
-            float raw_lux = data[i].data[0];
-            if (raw_lux < 0.0f) raw_lux = 0.0f;
-            if (!w->lux_init) {
-                w->filt_lux = raw_lux;
-                w->lux_init = true;
-            } else {
-                w->filt_lux = 0.70f * w->filt_lux + 0.30f * raw_lux;
-            }
-            light_ts = data[i].timestamp;
-            have_light = true;
-        }
-    }
 
     bool active = w->car_scene_active || w->car_motion_active || w->cct_active ||
                   w->shaking_active || w->pending_scene_emit || w->pending_cct_emit ||
@@ -669,6 +673,26 @@ static int wrap_poll(sensors_poll_device_1_t* dev, sensors_event_t* data, int co
     if (!active) {
         pthread_mutex_unlock(&g_lock);
         return n;
+    }
+
+    /* Track real LIGHT reading only when virtual CCT sensor needs it */
+    bool have_light = false;
+    int64_t light_ts = 0;
+    if (w->cct_active || w->pending_cct_emit) {
+        for (int i = 0; i < n; i++) {
+            if (data[i].type == SENSOR_TYPE_LIGHT) {
+                float raw_lux = data[i].data[0];
+                if (raw_lux < 0.0f) raw_lux = 0.0f;
+                if (!w->lux_init) {
+                    w->filt_lux = raw_lux;
+                    w->lux_init = true;
+                } else {
+                    w->filt_lux = 0.70f * w->filt_lux + 0.30f * raw_lux;
+                }
+                light_ts = data[i].timestamp;
+                have_light = true;
+            }
+        }
     }
 
     int out = n;
@@ -855,6 +879,7 @@ static int wrap_poll(sensors_poll_device_1_t* dev, sensors_event_t* data, int co
         }
     }
 
+    update_virtual_active_locked(w);
     pthread_mutex_unlock(&g_lock);
     return out;
 }
@@ -887,6 +912,7 @@ static int wrap_open(const struct hw_module_t* module, const char* id,
         if (real_hw_dev->close) real_hw_dev->close(real_hw_dev);
         return -ENOMEM;
     }
+    atomic_init(&w->any_virtual_active, false);
 
     w->real_dev = (sensors_poll_device_1_t*)real_hw_dev;
     w->motion_period_ns = 20000000LL; /* 50 Hz default */

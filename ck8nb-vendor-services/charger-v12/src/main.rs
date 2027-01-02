@@ -24,9 +24,8 @@ use rsbinder::{
 use std::ffi::CString;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 const DESCRIPTOR: &str = "vendor.oplus.hardware.charger.ICharger";
@@ -39,7 +38,8 @@ const TRANSACTION_GET_INTERFACE_HASH: TransactionCode = 0x00ff_fffe;
 const TX_INTERFACE: TransactionCode = 0x5f4e_5446; // INTERFACE_TRANSACTION ('_NTF')
 const LAST_USER_TX: TransactionCode = 0x00ff_fff0;
 
-const CACHE_TTL: Duration = Duration::from_millis(1500);
+const CACHE_TTL_PLUGGED: Duration = Duration::from_millis(1500);
+const CACHE_TTL_UNPLUGGED: Duration = Duration::from_millis(3000);
 const DESIGN_MAH: i32 = 5000;
 
 const PATH_BAT_CAPACITY: &str = "/sys/class/power_supply/battery/capacity";
@@ -530,7 +530,6 @@ fn read_sysfs_i32(path: &str, default_val: i32) -> i32 {
 }
 
 fn write_sysfs_str(path: &str, val: &str) -> bool {
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o666));
     if let Ok(mut f) = OpenOptions::new().write(true).open(path) {
         f.write_all(val.as_bytes()).is_ok()
     } else {
@@ -665,13 +664,7 @@ fn read_snapshot_fresh() -> ChgSnapshot {
         0
     };
 
-    let ta_w = if online && !bypass {
-        read_sysfs_i32(PATH_TA_POWER, 0)
-            .max(read_sysfs_i32(PATH_ADAPTER_CAP, 0))
-            .clamp(0, 100)
-    } else {
-        0
-    };
+    // ta_w sysfs reads removed: live_watts measures actual hardware V*I directly.
 
     let tran_vbus_mv = if online { read_sysfs_i32(PATH_TRAN_VBUS, 0) } else { 0 };
     let tran_ibus_ma = if online { read_sysfs_i32(PATH_TRAN_IBUS, 0).abs() } else { 0 };
@@ -709,7 +702,6 @@ fn read_snapshot_fresh() -> ChgSnapshot {
     let is_pc_sdp = online && detect_pc_usb();
     // Strict 3-tier charging display based strictly on honest live_watts (wall-only, never PC USB or bypass):
     // <=20W Normal (0), 21-32W VOOC (2, verified ChargeLevelAndLogoView), >=33W SuperVOOC (3).
-    let _ = ta_w;
     let chg_tier = if !online || is_pc_sdp || bypass || live_watts <= 20 {
         0
     } else if live_watts >= 33 {
@@ -742,23 +734,54 @@ fn read_snapshot_fresh() -> ChgSnapshot {
         input_ma = 0;
     }
 
-    let mut cycle = read_sysfs_i32(PATH_TRAN_CYCLE, -1);
-    if cycle < 0 {
-        cycle = read_sysfs_i32(PATH_CYCLE_COUNT, 0).max(0);
-    }
-
-    let mut fcc_mah = read_sysfs_i32(PATH_TRAN_QMAX, -1);
-    if !(2000..=10000).contains(&fcc_mah) {
-        fcc_mah = read_sysfs_i32(PATH_CHARGE_FULL, DESIGN_MAH);
-        if fcc_mah > 100_000 {
-            fcc_mah /= 1000;
+    // Battery health counters (cycle/fcc/soh) change at most once per full cycle; cache 600s to skip 4 sysfs reads/refresh.
+    static HEALTH_CACHE: OnceLock<Mutex<Option<(Instant, i32, i32, i32)>>> = OnceLock::new();
+    let (cycle, fcc_mah, soh) = {
+        let m = HEALTH_CACHE.get_or_init(|| Mutex::new(None));
+        let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if let Some((ts, c, f, s)) = *g {
+            if now.duration_since(ts) < Duration::from_secs(600) {
+                (c, f, s)
+            } else {
+                let mut c = read_sysfs_i32(PATH_TRAN_CYCLE, -1);
+                if c < 0 {
+                    c = read_sysfs_i32(PATH_CYCLE_COUNT, 0).max(0);
+                }
+                let mut f = read_sysfs_i32(PATH_TRAN_QMAX, -1);
+                if !(2000..=10000).contains(&f) {
+                    f = read_sysfs_i32(PATH_CHARGE_FULL, DESIGN_MAH);
+                    if f > 100_000 {
+                        f /= 1000;
+                    }
+                }
+                if !(2000..=10000).contains(&f) {
+                    f = DESIGN_MAH;
+                }
+                let s = ((f * 100 + DESIGN_MAH / 2) / DESIGN_MAH).clamp(1, 100);
+                *g = Some((now, c, f, s));
+                (c, f, s)
+            }
+        } else {
+            let mut c = read_sysfs_i32(PATH_TRAN_CYCLE, -1);
+            if c < 0 {
+                c = read_sysfs_i32(PATH_CYCLE_COUNT, 0).max(0);
+            }
+            let mut f = read_sysfs_i32(PATH_TRAN_QMAX, -1);
+            if !(2000..=10000).contains(&f) {
+                f = read_sysfs_i32(PATH_CHARGE_FULL, DESIGN_MAH);
+                if f > 100_000 {
+                    f /= 1000;
+                }
+            }
+            if !(2000..=10000).contains(&f) {
+                f = DESIGN_MAH;
+            }
+            let s = ((f * 100 + DESIGN_MAH / 2) / DESIGN_MAH).clamp(1, 100);
+            *g = Some((now, c, f, s));
+            (c, f, s)
         }
-    }
-    if !(2000..=10000).contains(&fcc_mah) {
-        fcc_mah = DESIGN_MAH;
-    }
-
-    let soh = ((fcc_mah * 100 + DESIGN_MAH / 2) / DESIGN_MAH).clamp(1, 100);
+    };
     // Live mA-integrated 0.01% decimal SOC anchored to exact status-bar capacity (climbs live with real mA).
     let soc_x100 = update_live_decimal_soc(online, bypass, cap, bat_chg_ma, fcc_mah);
 
@@ -787,7 +810,8 @@ fn read_snapshot_fresh() -> ChgSnapshot {
 fn get_snapshot() -> ChgSnapshot {
     let now = Instant::now();
     if let Some((ts, snap)) = *SNAPSHOT_CACHE.read().unwrap_or_else(|e| e.into_inner()) {
-        if now.duration_since(ts) < CACHE_TTL {
+        let ttl = if snap.online { CACHE_TTL_PLUGGED } else { CACHE_TTL_UNPLUGGED };
+        if now.duration_since(ts) < ttl {
             return snap;
         }
     }
@@ -1222,9 +1246,6 @@ impl rsbinder::Remotable for ChargerBinderService {
 
 fn main() {
     log_info(concat!("OplusChargerV12 v", env!("CARGO_PKG_VERSION"), " (3-Tier <=20W Normal / 21-32W VOOC / >=33W SuperVOOC + Always-On Watts/Decimals + 33W Thermal Guard + OTG Fix) starting"));
-    for &p in BYPASS_PATHS {
-        let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o666));
-    }
     set_bypass_state(false);
     let mut pipe_fds: [libc::c_int; 2] = [-1, -1];
     let has_pipe = unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) == 0 };
@@ -1234,14 +1255,16 @@ fn main() {
     let wake_rd = if has_pipe { pipe_fds[0] } else { -1 };
 
     std::thread::spawn(move || {
-        // Open NETLINK_KOBJECT_UEVENT for instant 0ms plug/unplug/power_supply events and 0 wakes unplugged.
-        let uevent_fd = unsafe {
-            let fd = libc::socket(
-                libc::AF_NETLINK,
-                libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-                libc::NETLINK_KOBJECT_UEVENT,
-            );
-            if fd >= 0 {
+        fn open_uevent_socket() -> libc::c_int {
+            unsafe {
+                let fd = libc::socket(
+                    libc::AF_NETLINK,
+                    libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                    libc::NETLINK_KOBJECT_UEVENT,
+                );
+                if fd < 0 {
+                    return -1;
+                }
                 let mut addr: libc::sockaddr_nl = std::mem::zeroed();
                 addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
                 addr.nl_groups = 1; // kernel uevents
@@ -1249,16 +1272,17 @@ fn main() {
                     fd,
                     &addr as *const libc::sockaddr_nl as *const libc::sockaddr,
                     std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
-                ) != 0 {
+                ) != 0
+                {
                     libc::close(fd);
-                    -1
-                } else {
-                    fd
+                    return -1;
                 }
-            } else {
-                -1
+                fd
             }
-        };
+        }
+
+        let mut uevent_fd = open_uevent_socket();
+        let mut last_reopen_try = Instant::now();
         if uevent_fd >= 0 {
             log_info("guard worker: NETLINK_KOBJECT_UEVENT active (0 wakes unplugged)");
         } else {
@@ -1272,45 +1296,97 @@ fn main() {
             *SNAPSHOT_CACHE.write().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), snap));
             sync_full_speed_charge_guard(snap.online, snap.pc_online, snap.bypass, snap.temp, snap.cap);
 
+            if uevent_fd < 0 && last_reopen_try.elapsed() >= Duration::from_secs(60) {
+                last_reopen_try = Instant::now();
+                uevent_fd = open_uevent_socket();
+                if uevent_fd >= 0 {
+                    log_info("guard worker: NETLINK_KOBJECT_UEVENT recovered");
+                }
+            }
+
             if uevent_fd < 0 {
-                let secs = if snap.online { 2 } else { 10 };
+                let secs = if !snap.online { 15 } else if snap.pc_online { 10 } else if snap.temp >= 420 { 2 } else { 5 };
                 std::thread::sleep(Duration::from_secs(secs));
                 continue;
             }
 
-            let mut fds = [
-                libc::pollfd { fd: uevent_fd, events: libc::POLLIN, revents: 0 },
-                libc::pollfd { fd: wake_rd, events: libc::POLLIN, revents: 0 },
-            ];
-            let nfds: libc::nfds_t = if wake_rd >= 0 { 2 } else { 1 };
-            // Unplugged: block indefinitely (-1) until power_supply uevent or bypass state change.
-            // Plugged: 2000ms cadence for thermal guard + 15s wakelock refresh, or instant on uevent.
-            let timeout_ms: libc::c_int = if snap.online { 2000 } else { -1 };
-            let rc = unsafe { libc::poll(fds.as_mut_ptr(), nfds, timeout_ms) };
-            if rc <= 0 {
-                continue;
-            }
-            if wake_rd >= 0 && (fds[1].revents & libc::POLLIN) != 0 {
-                loop {
-                    let n = unsafe { libc::read(wake_rd, pbuf.as_mut_ptr() as *mut libc::c_void, pbuf.len()) };
-                    if n <= 0 { break; }
+            // Inner poll loop: unrelated kernel uevents while unplugged drain and re-poll with 0 sysfs reads.
+            loop {
+                let mut fds = [
+                    libc::pollfd { fd: uevent_fd, events: libc::POLLIN, revents: 0 },
+                    libc::pollfd { fd: wake_rd, events: libc::POLLIN, revents: 0 },
+                ];
+                let nfds: libc::nfds_t = if wake_rd >= 0 { 2 } else { 1 };
+                // Unplugged: -1 (0 timer wakeups); PC USB: 10s; Wall AC: 5s (2s only when >=42.0C near thermal guard).
+                let timeout_ms: libc::c_int = if !snap.online {
+                    -1
+                } else if snap.pc_online {
+                    10_000
+                } else if snap.temp >= 420 {
+                    2_000
+                } else {
+                    5_000
+                };
+                let rc = unsafe { libc::poll(fds.as_mut_ptr(), nfds, timeout_ms) };
+                if rc < 0 {
+                    let err = std::io::Error::last_os_error().raw_os_error();
+                    if err == Some(libc::EINTR) {
+                        continue;
+                    }
+                    log_info("guard worker: netlink poll() error -> closing socket & backing off");
+                    unsafe { libc::close(uevent_fd); }
+                    uevent_fd = -1;
+                    last_reopen_try = Instant::now();
+                    std::thread::sleep(Duration::from_secs(2));
+                    break;
                 }
-            }
-            if (fds[0].revents & libc::POLLIN) != 0 {
-                let mut ps_event = false;
-                loop {
-                    let n = unsafe { libc::recv(uevent_fd, ubuf.as_mut_ptr() as *mut libc::c_void, ubuf.len(), 0) };
-                    if n <= 0 { break; }
-                    let slice = &ubuf[..n as usize];
-                    if slice.windows(22).any(|w| w == b"SUBSYSTEM=power_supply")
-                        || slice.windows(15).any(|w| w == b"SUBSYSTEM=typec")
-                    {
-                        ps_event = true;
+                if rc == 0 {
+                    break;
+                }
+                let mut woke_pipe = false;
+                if wake_rd >= 0 && (fds[1].revents & libc::POLLIN) != 0 {
+                    woke_pipe = true;
+                    loop {
+                        let n = unsafe { libc::read(wake_rd, pbuf.as_mut_ptr() as *mut libc::c_void, pbuf.len()) };
+                        if n <= 0 { break; }
                     }
                 }
-                if !ps_event && !snap.online {
-                    // Ignore unrelated uevents while unplugged without doing sysfs reads
-                    continue;
+                if (fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                    log_info("guard worker: netlink poll error/NVAL -> closing socket & backing off");
+                    unsafe { libc::close(uevent_fd); }
+                    uevent_fd = -1;
+                    last_reopen_try = Instant::now();
+                    std::thread::sleep(Duration::from_secs(2));
+                    break;
+                }
+                let mut ps_event = false;
+                if (fds[0].revents & libc::POLLIN) != 0 {
+                    loop {
+                        let n = unsafe { libc::recv(uevent_fd, ubuf.as_mut_ptr() as *mut libc::c_void, ubuf.len(), 0) };
+                        if n < 0 {
+                            let err = std::io::Error::last_os_error().raw_os_error();
+                            if err == Some(libc::ENOBUFS) {
+                                // Kernel netlink overflow: force fresh sysfs resync so no plug/unplug is ever missed.
+                                ps_event = true;
+                            } else if err != Some(libc::EAGAIN) && err != Some(libc::EWOULDBLOCK) && err != Some(libc::EINTR) {
+                                unsafe { libc::close(uevent_fd); }
+                                uevent_fd = -1;
+                                last_reopen_try = Instant::now();
+                                ps_event = true;
+                            }
+                            break;
+                        }
+                        if n == 0 { break; }
+                        let slice = &ubuf[..n as usize];
+                        if slice.windows(22).any(|w| w == b"SUBSYSTEM=power_supply")
+                            || slice.windows(15).any(|w| w == b"SUBSYSTEM=typec")
+                        {
+                            ps_event = true;
+                        }
+                    }
+                }
+                if woke_pipe || ps_event || snap.online || uevent_fd < 0 {
+                    break;
                 }
             }
         }

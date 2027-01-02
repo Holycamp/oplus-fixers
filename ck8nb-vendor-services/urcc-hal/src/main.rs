@@ -12,6 +12,7 @@ use rsbinder::{
 };
 use std::ffi::CString;
 use std::io::Write;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -70,44 +71,62 @@ fn log_info(msg: &str) {
     }
 }
 
-fn read_raw_gpu_pct() -> u32 {
-    // 1. MediaTek GED gpu_utilization: "<active> <3d> <idle>"
-    if let Ok(s) = std::fs::read_to_string("/sys/kernel/ged/hal/gpu_utilization") {
-        if let Some(first) = s.split_whitespace().next().and_then(|w| w.parse::<u32>().ok()) {
-            return first.min(100);
-        }
-    }
+static GPU_NODE: AtomicU8 = AtomicU8::new(0);
 
-    // 2. Fallback: /sys/module/ged/parameters/gpu_loading
-    if let Ok(s) = std::fs::read_to_string("/sys/module/ged/parameters/gpu_loading") {
-        if let Ok(v) = s.trim().parse::<u32>() {
-            return v.min(100);
-        }
+fn discover_gpu_node() -> u8 {
+    let found = if std::path::Path::new("/sys/kernel/ged/hal/gpu_utilization").exists() {
+        1
+    } else if std::path::Path::new("/sys/module/ged/parameters/gpu_loading").exists() {
+        2
+    } else if std::path::Path::new("/proc/mtk_mali/utilization").exists() {
+        3
+    } else {
+        0
+    };
+    if found != 0 {
+        GPU_NODE.store(found, Ordering::Relaxed);
     }
-
-    // 3. Fallback: /proc/mtk_mali/utilization
-    if let Ok(s) = std::fs::read_to_string("/proc/mtk_mali/utilization") {
-        for tok in s.split(|c: char| c.is_whitespace() || c == '=' || c == '%') {
-            if let Ok(v) = tok.parse::<u32>() {
-                if v <= 100 {
-                    return v;
-                }
-            }
-        }
-    }
-
-    0
+    found
 }
 
-fn read_live_gpu_pct() -> u32 {
+fn read_raw_gpu_pct() -> Option<u32> {
+    let mut node = GPU_NODE.load(Ordering::Relaxed);
+    if node == 0 {
+        node = discover_gpu_node();
+    }
+    let val = match node {
+        1 => std::fs::read_to_string("/sys/kernel/ged/hal/gpu_utilization")
+            .ok()
+            .and_then(|s| s.split_whitespace().next().and_then(|w| w.parse::<u32>().ok()))
+            .map(|v| v.min(100)),
+        2 => std::fs::read_to_string("/sys/module/ged/parameters/gpu_loading")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .map(|v| v.min(100)),
+        3 => std::fs::read_to_string("/proc/mtk_mali/utilization")
+            .ok()
+            .and_then(|s| {
+                s.split(|c: char| c.is_whitespace() || c == '=' || c == '%')
+                    .find_map(|tok| tok.parse::<u32>().ok().filter(|&v| v <= 100))
+            }),
+        _ => None,
+    };
+    if val.is_none() && node != 0 {
+        // Node disappeared or driver restarted: invalidate cache so next call re-probes.
+        GPU_NODE.store(0, Ordering::Relaxed);
+    }
+    val
+}
+
+fn read_live_gpu_pct() -> Option<u32> {
     let mut st = GPU_STATE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(ts) = st.last_sample {
-        if ts.elapsed() < Duration::from_millis(500) {
-            return st.last_avg;
+        if ts.elapsed() < Duration::from_millis(1500) && st.ring_len > 0 {
+            return Some(st.last_avg);
         }
     }
 
-    let raw = read_raw_gpu_pct();
+    let raw = read_raw_gpu_pct()?;
     let idx = st.ring_idx;
     st.ring[idx] = raw;
     st.ring_idx = (st.ring_idx + 1) % 3;
@@ -119,7 +138,7 @@ fn read_live_gpu_pct() -> u32 {
     let avg = (sum / (st.ring_len as u32)).min(100);
     st.last_avg = avg;
     st.last_sample = Some(Instant::now());
-    avg
+    Some(avg)
 }
 
 fn write_urcc_request_data(
@@ -186,13 +205,14 @@ fn dispatch_res_state_request(data: &mut Parcel, reply: &mut Parcel) -> BinderRe
             !path.starts_with('/')
                 && (*id == RES_GPU_BUSY_PERCENTAGE || *id == RES_GPU_MEASURE_LOADING)
         });
-    let gpu_pct = if need_gpu { read_live_gpu_pct() } else { 0 };
+    let gpu_pct = if need_gpu { read_live_gpu_pct() } else { None };
 
     let mut results: Vec<(i32, String, String, String)> = Vec::new();
     if reqs.is_empty() {
+        let val = gpu_pct.map(|p| format!("{p}%")).unwrap_or_default();
         results.push((
             RES_GPU_BUSY_PERCENTAGE,
-            format!("{gpu_pct}%"),
+            val,
             "0".to_string(),
             String::new(),
         ));
@@ -202,11 +222,13 @@ fn dispatch_res_state_request(data: &mut Parcel, reply: &mut Parcel) -> BinderRe
                 let val = read_sysfs_bounded(&res_path);
                 results.push((res_id, val, "0".to_string(), res_path));
             } else if res_id == RES_GPU_BUSY_PERCENTAGE {
-                results.push((res_id, format!("{gpu_pct}%"), "0".to_string(), String::new()));
+                let val = gpu_pct.map(|p| format!("{p}%")).unwrap_or_default();
+                results.push((res_id, val, "0".to_string(), String::new()));
             } else if res_id == RES_GPU_MEASURE_LOADING {
-                results.push((res_id, format!("{gpu_pct}"), "0".to_string(), String::new()));
+                let val = gpu_pct.map(|p| format!("{p}")).unwrap_or_default();
+                results.push((res_id, val, "0".to_string(), String::new()));
             } else {
-                results.push((res_id, "0".to_string(), "0".to_string(), String::new()));
+                results.push((res_id, String::new(), "0".to_string(), String::new()));
             }
         }
     }
@@ -290,15 +312,27 @@ fn main() {
     let _ = ProcessState::join_thread_pool();
 }
 
-/// Client-supplied paths are limited to sysfs/procfs, no "..", max 4 KiB read.
+/// Client-supplied paths are strictly restricted to safe telemetry sysfs/procfs prefixes, no "..", max 4 KiB.
 fn read_sysfs_bounded(path: &str) -> String {
     use std::io::Read;
-    if !(path.starts_with("/sys/") || path.starts_with("/proc/")) || path.contains("..") {
-        return "0".to_string();
+    const ALLOWED_PREFIXES: &[&str] = &[
+        "/sys/devices/system/cpu/",
+        "/sys/class/thermal/",
+        "/sys/class/devfreq/",
+        "/sys/kernel/ged/",
+        "/sys/module/ged/",
+        "/proc/gpufreq",
+        "/proc/mtk_mali/",
+        "/proc/ppm/",
+        "/proc/stat",
+        "/proc/meminfo",
+    ];
+    if path.contains("..") || path.contains('\0') || !ALLOWED_PREFIXES.iter().any(|p| path.starts_with(p)) {
+        return String::new();
     }
     let mut buf = String::new();
     match std::fs::File::open(path).and_then(|f| f.take(4096).read_to_string(&mut buf)) {
         Ok(_) => buf.trim().to_string(),
-        Err(_) => "0".to_string(),
+        Err(_) => String::new(),
     }
 }

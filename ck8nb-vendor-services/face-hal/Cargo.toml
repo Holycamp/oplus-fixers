@@ -16,6 +16,8 @@ tract-onnx = "0.23"
 rsbinder-aidl = "0.13"
 
 [profile.release]
+opt-level = 3
 lto = "thin"
-codegen-units = 4
+codegen-units = 1
+panic = "abort"
 strip = true

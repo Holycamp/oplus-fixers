@@ -19,6 +19,7 @@ use bindings::{BnDisplayColorFeature, BnDisplayPanelFeature, BnMixLut3D, IDispla
 use std::ffi::CString;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
 
 const HBM_NODE: &str = "/sys/kernel/tran_display/lcm_hbm_state";
 const BL_NODE: &str = "/sys/class/leds/lcd-backlight/brightness";
@@ -56,17 +57,28 @@ fn init_fast_fds() {
     }
 }
 
-static BOOST_STOP: AtomicBool = AtomicBool::new(false);
+static BOOST_SYNC: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
 
-fn stop_cpu_boost() {
-    BOOST_STOP.store(true, Ordering::SeqCst);
+fn boost_sync() -> &'static (Mutex<bool>, Condvar) {
+    BOOST_SYNC.get_or_init(|| (Mutex::new(false), Condvar::new()))
 }
 
-/// Holds `/dev/cpu_dma_latency` at 0us during active FOD unlock (max 400ms),
-/// releasing within 10ms the moment the finger lifts or the phone unlocks.
+fn stop_cpu_boost() {
+    let (lock, cvar) = boost_sync();
+    if let Ok(mut stop) = lock.lock() {
+        *stop = true;
+        cvar.notify_all();
+    }
+}
+
+/// Holds `/dev/cpu_dma_latency` at 0us during active FOD unlock (max 250ms, 0 poll wakeups via Condvar),
+/// releasing immediately the moment the finger lifts or the phone unlocks.
 fn boost_cpu_for_fod() {
     static BOOST_ACTIVE: AtomicBool = AtomicBool::new(false);
-    BOOST_STOP.store(false, Ordering::SeqCst);
+    let (lock, _) = boost_sync();
+    if let Ok(mut stop) = lock.lock() {
+        *stop = false;
+    }
     if BOOST_ACTIVE.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -79,11 +91,11 @@ fn boost_cpu_for_fod() {
             if fd >= 0 {
                 let zero: i32 = 0;
                 let _ = libc::write(fd, &zero as *const i32 as *const libc::c_void, 4);
-                for _ in 0..40 {
-                    if BOOST_STOP.load(Ordering::Relaxed) {
-                        break;
+                let (lock, cvar) = boost_sync();
+                if let Ok(stop) = lock.lock() {
+                    if !*stop {
+                        let _ = cvar.wait_timeout(stop, std::time::Duration::from_millis(250));
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(10));
                 }
                 libc::close(fd);
             }
@@ -300,7 +312,7 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 /// Returns `Some(true)` if finger is on glass, `Some(false)` if lifted, `None` if ioctl unavailable.
 fn is_finger_physically_down() -> Option<bool> {
     const EVIOCGKEY_96: libc::c_int = 0x8060_4518u32 as libc::c_int;
-    let path = find_touch_evdev();
+    let path = find_touch_evdev()?;
     let cpath = CString::new(path).ok()?;
     let mut bits = [0u8; 96];
     let rc = unsafe {
@@ -344,7 +356,7 @@ fn trigger_hbm_now() {
 /// once the panel has finished waking and HBM is solidly lit, so Goodix HAL
 /// captures a crisp optical frame and unlocks on the very first SOFOD touch.
 fn reinject_fod_down_into_tpd() {
-    let path = find_touch_evdev();
+    let Some(path) = find_touch_evdev() else { return };
     let Ok(cpath) = CString::new(path) else { return };
     SYNTH_REINJECT.store(true, Ordering::SeqCst);
     unsafe {
@@ -488,21 +500,17 @@ fn handle_fod_up() {
     }
 }
 
-fn find_touch_evdev() -> &'static str {
-    static PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    PATH.get_or_init(|| {
-        for i in 0..16 {
-            let name_path = format!("/sys/class/input/event{i}/device/name");
-            if let Ok(name) = std::fs::read_to_string(&name_path) {
-                let n = name.trim();
-                if n.contains("mtk-tpd") || n.contains("fts") || n.contains("touch") {
-                    return format!("/dev/input/event{i}");
-                }
+fn find_touch_evdev() -> Option<String> {
+    for i in 0..16 {
+        let name_path = format!("/sys/class/input/event{i}/device/name");
+        if let Ok(name) = std::fs::read_to_string(&name_path) {
+            let n = name.trim();
+            if n.contains("mtk-tpd") || n.contains("fts") || n.contains("touch") {
+                return Some(format!("/dev/input/event{i}"));
             }
         }
-        "/dev/input/event3".to_string()
-    })
-    .as_str()
+    }
+    None
 }
 
 /// Direct `mtk-tpd` evdev watcher:
@@ -521,7 +529,11 @@ fn evdev_fod_watch() {
     let mut last_tap_y: i32 = 0;
 
     loop {
-        let path = find_touch_evdev();
+        let Some(path) = find_touch_evdev() else {
+            logging::error("evdev: touch input node not found yet; retrying in 3s");
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            continue;
+        };
         let mut f = match std::fs::File::open(&path) {
             Ok(f) => f,
             Err(e) => {
@@ -620,9 +632,6 @@ fn evdev_fod_watch() {
 }
 
 fn fod_watch() {
-    unsafe {
-        libc::setpriority(libc::PRIO_PROCESS, 0, -15);
-    }
     loop {
         let mut f = match std::fs::File::open("/dev/kmsg") {
             Ok(f) => f,
@@ -647,15 +656,15 @@ fn fod_watch() {
                     if msg.len() < 12 || contains_bytes(msg, b"gesture_data_write") {
                         continue;
                     }
-                    let is_hbm = contains_bytes(msg, b"hbm");
-                    let is_fod = contains_bytes(msg, b"fod finger ");
-                    let is_mode = contains_bytes(msg, b"core mode change");
-                    let is_doze_on = contains_bytes(msg, b"panel_doze_enable");
-                    let is_doze_off = contains_bytes(msg, b"panel_doze_disable end");
-                    let is_bl_off = contains_bytes(msg, b"lcm_setbacklight_cmdq level = 0");
-                    let is_bl_on = contains_bytes(msg, b"lcm_setbacklight_cmdq level =")
-                        && !is_bl_off;
-                    if !is_hbm && !is_fod && !is_mode && !is_doze_on && !is_doze_off && !is_bl_off && !is_bl_on {
+                    let is_bl = contains_bytes(msg, b"lcm_setbacklight_cmdq level =");
+                    let is_bl_off = is_bl && contains_bytes(msg, b"lcm_setbacklight_cmdq level = 0");
+                    let is_bl_on = is_bl && !is_bl_off;
+                    let is_hbm = !is_bl && contains_bytes(msg, b"hbm");
+                    let is_fod = !is_bl && !is_hbm && contains_bytes(msg, b"fod finger ");
+                    let is_doze_on = !is_bl && !is_hbm && !is_fod && contains_bytes(msg, b"panel_doze_enable");
+                    let is_doze_off = !is_bl && !is_hbm && !is_fod && !is_doze_on && contains_bytes(msg, b"panel_doze_disable end");
+                    let is_mode = !is_bl && !is_hbm && !is_fod && !is_doze_on && !is_doze_off && contains_bytes(msg, b"core mode change");
+                    if !is_bl && !is_hbm && !is_fod && !is_mode && !is_doze_on && !is_doze_off {
                         continue;
                     }
 
@@ -937,8 +946,25 @@ fn main() {
                 n.contains("xia") && n.contains("display") && n.contains("adaptor")
             })
     });
-    if xia_present {
-        logging::info("xia.display.adaptor present -> preserving its IDisplayPanelFeature/default (FOD/DCF/MixLut3D active)");
+    let external_vintf_declared = ["/vendor/etc/vintf/manifest", "/odm/etc/vintf/manifest"]
+        .iter()
+        .any(|dir| {
+            std::fs::read_dir(dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|e| {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    name.ends_with(".xml")
+                        && name != "dpf_hal.xml"
+                        && std::fs::read_to_string(e.path())
+                            .map(|s| s.contains("vendor.oplus.hardware.displaypanelfeature"))
+                            .unwrap_or(false)
+                })
+        });
+    if xia_present && external_vintf_declared {
+        logging::info("IDisplayPanelFeature/default deterministically owned by xia.display.adaptor VINTF manifest -> preserving single provider");
     } else {
         let binder = BnDisplayPanelFeature::new_binder(Dpf);
         match hub::add_service(SERVICE_NAME, binder.as_binder()) {

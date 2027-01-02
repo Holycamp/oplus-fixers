@@ -365,7 +365,7 @@ impl ISession for FaceSession {
                         && !done.load(Ordering::Relaxed)
                         && start.elapsed() < Duration::from_secs(25)
                     {
-                        std::thread::sleep(Duration::from_millis(35));
+                        std::thread::sleep(Duration::from_millis(50));
                     }
                     let was_done = done.load(Ordering::SeqCst);
                     let was_cancelled = stop_bg.load(Ordering::SeqCst);
@@ -488,7 +488,7 @@ impl ISession for FaceSession {
                         && !matched.load(Ordering::Relaxed)
                         && start.elapsed() < Duration::from_secs(5)
                     {
-                        std::thread::sleep(Duration::from_millis(30));
+                        std::thread::sleep(Duration::from_millis(50));
                     }
                     let ok = matched.load(Ordering::SeqCst);
                     let cancelled = stop_bg.load(Ordering::SeqCst);
@@ -656,9 +656,12 @@ impl IFace for FaceHal {
 
 fn main() {
     log_info("FaceHal v0.4.4 starting (SFace + MiniFASNetV2, MAX_FACES=5, TIMEOUT-clean, DupGuard)");
-    std::thread::spawn(|| {
-        let _ = init_neural_models();
-    });
+    // Power-efficient startup: only pre-warm neural models if at least one face is enrolled.
+    if !list_enrolled_ids(0).is_empty() {
+        std::thread::spawn(|| {
+            let _ = init_neural_models();
+        });
+    }
     if let Err(e) = ProcessState::init_default() {
         log_err(&format!("binder init failed: {e:?}"));
         std::process::exit(1);

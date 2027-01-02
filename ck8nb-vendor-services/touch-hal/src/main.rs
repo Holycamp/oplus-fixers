@@ -23,25 +23,21 @@ const NODE_SINGLE_TAP: i32 = 22;
 const NODE_85: i32 = 85;
 const FTS_BUF_FALLBACK: &str = "/sys/devices/platform/soc/11015000.i2c/i2c-0/0-0038/fts_gesture_buf";
 
-fn find_fts_buf_path() -> &'static str {
-    static PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    PATH.get_or_init(|| {
-        if std::path::Path::new(FTS_BUF_FALLBACK).exists() {
-            return FTS_BUF_FALLBACK.to_string();
-        }
-        if let Ok(entries) = fs::read_dir("/sys/bus/i2c/devices") {
-            for e in entries.flatten() {
-                let candidate = e.path().join("fts_gesture_buf");
-                if candidate.exists() {
-                    if let Some(s) = candidate.to_str() {
-                        return s.to_string();
-                    }
+fn find_fts_buf_path() -> Option<String> {
+    if std::path::Path::new(FTS_BUF_FALLBACK).exists() {
+        return Some(FTS_BUF_FALLBACK.to_string());
+    }
+    if let Ok(entries) = fs::read_dir("/sys/bus/i2c/devices") {
+        for e in entries.flatten() {
+            let candidate = e.path().join("fts_gesture_buf");
+            if candidate.exists() {
+                if let Some(s) = candidate.to_str() {
+                    return Some(s.to_string());
                 }
             }
         }
-        FTS_BUF_FALLBACK.to_string()
-    })
-    .as_str()
+    }
+    None
 }
 
 static DT2W: AtomicBool = AtomicBool::new(true);
@@ -114,7 +110,8 @@ fn parse_points_from_text(t: &str) -> (String, i32) {
 }
 
 fn read_direct_fts_gesture() -> Option<String> {
-    let t = read_sysfs_libc(find_fts_buf_path());
+    let path = find_fts_buf_path()?;
+    let t = read_sysfs_libc(&path);
     for line in t.lines() {
         if let Some(val) = line.trim().strip_prefix("Gesture ID:") {
             let v = val.trim();
@@ -234,12 +231,13 @@ impl IOplusTouch for TouchHal {
     }
 
     fn touchWriteNodeFile(&self, _d: i32, flag: i32, info: &str) -> BinderResult<i32> {
-        logging::info(&format!("touchWriteNodeFile flag={flag} info={info}"));
         match flag {
             NODE_DOUBLE_TAP | NODE_DOUBLE_TAP_INDEP => {
+                logging::info(&format!("touchWriteNodeFile flag={flag} info={info}"));
                 Ok(if set_dt2w_enabled(parse_touch_enable(info)) { 0 } else { -1 })
             }
             NODE_SINGLE_TAP => {
+                logging::info(&format!("touchWriteNodeFile flag={flag} info={info}"));
                 Ok(if set_single_tap_enabled(parse_touch_enable(info)) { 0 } else { -1 })
             }
             _ => Ok(0),
@@ -251,12 +249,13 @@ impl IOplusTouch for TouchHal {
     }
 
     fn touchWriteNodeFileOneWay(&self, _d: i32, flag: i32, info: &str) -> BinderResult<()> {
-        logging::info(&format!("touchWriteNodeFileOneWay flag={flag} info={info}"));
         match flag {
             NODE_DOUBLE_TAP | NODE_DOUBLE_TAP_INDEP => {
+                logging::info(&format!("touchWriteNodeFileOneWay flag={flag} info={info}"));
                 let _ = set_dt2w_enabled(parse_touch_enable(info));
             }
             NODE_SINGLE_TAP => {
+                logging::info(&format!("touchWriteNodeFileOneWay flag={flag} info={info}"));
                 let _ = set_single_tap_enabled(parse_touch_enable(info));
             }
             _ => {}

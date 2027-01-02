@@ -2,6 +2,4 @@ service vendor.face-default /vendor/bin/hw/android.hardware.biometrics.face-serv
     class late_start
     user system
     group system camera
-    task_profiles ProcessCapacityHigh
-    capabilities SYS_NICE
     restart_period 5
