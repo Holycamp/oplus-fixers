@@ -19,4 +19,4 @@ Install into ROM vendor image (MIO-KITCHEN):
 4. Repack vendor.img & reboot.
 
 Verify on device (cmd.exe):
-  adb shell "su -c 'dumpsys sensorservice | grep -i -e car_scene -e car_motion -e cct -e shaking -e 33171091 -e 33171092 -e 33171001 -e 33171085; logcat -d | grep -i -e CK8nB_AntiDizzy -e AntiDizzy | tail -n 20'"
+  adb shell "su -c 'dumpsys sensorservice | grep -i -e car_scene -e car_motion -e 3317109; logcat -d | grep -i -e CK8nB_AntiDizzy -e AntiDizzy | tail -n 20'"

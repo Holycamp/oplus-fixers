@@ -1,27 +1,23 @@
-//! Clean, zero-CPU-idle Rust AIDL HAL for `vendor.oplus.hardware.performance.IPerformance/default` (V4).
-//! v2.4:
-//! - Fixes `TX_GET_INTERFACE_VERSION` (0x00ff_ffff) & `TX_GET_INTERFACE_HASH` (0x00ff_fffe) to match
-//!   the generated bindings (V4 hash c52602520ce4cad6e05e1e81a8114942f272d5ad).
+//! Clean, zero-CPU-idle Rust AIDL HAL for `vendor.oplus.hardware.performance.IPerformance/default` (V5).
+//! v2.5:
+//! - Fixes `TX_GET_INTERFACE_VERSION` (0x00ff_ffff) & `TX_GET_INTERFACE_HASH` (0x00ff_fffe).
 //! - Implements live `getHICpuLoading` (TX 0x24) returning `"cur_cpuloading:<pct>"` from `/proc/stat`
 //!   with a 1000 ms window + 3-sample moving average (drops noisy cpufreq-ratio fallback).
 //! - Zero background threads and zero interference with MTK `libPowerHal`.
-
-mod logging;
 
 use rsbinder::{
     hub, Binder, Interface, Parcel, ProcessState, Result as BinderResult, Stability, StatusCode,
     TransactionCode, FIRST_CALL_TRANSACTION,
 };
+use std::ffi::CString;
 use std::io::Write;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use logging::{error, info};
-
 const DESCRIPTOR: &str = "vendor.oplus.hardware.performance.IPerformance";
 const SERVICE_NAME: &str = "vendor.oplus.hardware.performance.IPerformance/default";
-const INTERFACE_VERSION: i32 = 4;
-const INTERFACE_HASH: &str = "c52602520ce4cad6e05e1e81a8114942f272d5ad";
+const INTERFACE_VERSION: i32 = 5;
+const INTERFACE_HASH: &str = "ae5dbae1f1d35dcb2c795c46ea9d9950f813e739";
 
 const TX_GET_HI_CPU_LOADING: TransactionCode = 0x24;
 const TX_GET_INTERFACE_VERSION: TransactionCode = 0x00ff_ffff;
@@ -56,6 +52,23 @@ impl CpuState {
 }
 
 static CPU_STATE: Mutex<CpuState> = Mutex::new(CpuState::new());
+
+#[link(name = "log")]
+extern "C" {
+    fn __android_log_write(
+        prio: libc::c_int,
+        tag: *const libc::c_char,
+        text: *const libc::c_char,
+    ) -> libc::c_int;
+}
+
+fn log_info(msg: &str) {
+    if let Ok(c) = CString::new(msg) {
+        unsafe {
+            __android_log_write(4, b"OplusPerfHal\0".as_ptr() as *const _, c.as_ptr());
+        }
+    }
+}
 
 fn read_proc_stat_totals() -> Option<(u64, u64)> {
     let text = std::fs::read_to_string("/proc/stat").ok()?;
@@ -175,9 +188,7 @@ impl rsbinder::Remotable for PerfService {
 }
 
 fn main() {
-    logging::init();
-    logging::init_rsbinder_logger();
-    info("OplusPerfHal (IPerformance V4 v2.4 smoothed CPU %, no CPU frequency limits) starting");
+    log_info("OplusPerfHal (IPerformance V5 v2.4.3 smoothed CPU %, no CPU frequency limits) starting");
     if let Some((t, i)) = read_proc_stat_totals() {
         let mut st = CPU_STATE.lock().unwrap_or_else(|e| e.into_inner());
         st.prev_total = t;
@@ -185,15 +196,15 @@ fn main() {
         st.has_prev = true;
     }
     if let Err(e) = ProcessState::init_default() {
-        error(&format!("binder init failed: {e:?}"));
+        log_info(&format!("binder init failed: {e:?}"));
         std::process::exit(1);
     }
     ProcessState::start_thread_pool();
     let binder = Binder::new_with_stability(PerfService, Stability::Vintf);
     match hub::add_service(SERVICE_NAME, binder.as_binder()) {
-        Ok(()) => info(&format!("registered {SERVICE_NAME}")),
+        Ok(()) => log_info(&format!("registered {SERVICE_NAME}")),
         Err(e) => {
-            error(&format!("register failed: {e:?}"));
+            log_info(&format!("register failed: {e:?}"));
             std::process::exit(1);
         }
     }

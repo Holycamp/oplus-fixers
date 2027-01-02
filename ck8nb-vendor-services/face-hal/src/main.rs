@@ -4,19 +4,22 @@
 //! - Multi-face (up to 5 faces), serialized camera handoff + retry, live ColorOS previewSurface,
 //!   blur rejection, and 2-consecutive-frame live confirmation.
 
+#![allow(non_snake_case, dead_code, unused_imports)]
+
 mod camera_ndk;
 mod face_engine;
-mod logging;
 
-mod bindings;
+pub mod aidl {
+    include!(concat!(env!("OUT_DIR"), "/face_aidl.rs"));
+}
 
-use bindings::android::hardware::biometrics::common::{
+use aidl::android::hardware::biometrics::common::{
     CommonProps::CommonProps,
     ICancellationSignal::{BnCancellationSignal, ICancellationSignal},
     OperationContext::OperationContext,
     SensorStrength::SensorStrength,
 };
-use bindings::android::hardware::biometrics::face::{
+use aidl::android::hardware::biometrics::face::{
     AcquiredInfo::AcquiredInfo,
     BaseFrame::BaseFrame,
     EnrollmentFrame::EnrollmentFrame,
@@ -31,8 +34,8 @@ use bindings::android::hardware::biometrics::face::{
     ISessionCallback::ISessionCallback,
     SensorProps::SensorProps,
 };
-use bindings::android::hardware::common::NativeHandle::NativeHandle;
-use bindings::android::hardware::keymaster::{
+use aidl::android::hardware::common::NativeHandle::NativeHandle;
+use aidl::android::hardware::keymaster::{
     HardwareAuthToken::HardwareAuthToken,
     HardwareAuthenticatorType::HardwareAuthenticatorType,
     Timestamp::Timestamp,
@@ -44,16 +47,51 @@ use face_engine::{
     match_threshold, next_free_face_id, remove_faces, save_face, DetectResult, EMBED_DIM,
     ENROLL_SAMPLES, MAX_FACES_PER_USER,
 };
-pub use logging::{error, info, log_err, log_info};
 use rsbinder::{hub, BinderResult, Interface, ProcessState, Strong};
+use std::ffi::CString;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const SERVICE_NAME: &str = "android.hardware.biometrics.face.IFace/default";
+const ANDROID_LOG_INFO: libc::c_int = 4;
+const ANDROID_LOG_ERROR: libc::c_int = 6;
 
 static ACTIVE_CAM: Mutex<Option<CameraSession>> = Mutex::new(None);
 static ACTIVE_STOP: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+
+#[link(name = "log")]
+extern "C" {
+    fn __android_log_write(
+        prio: libc::c_int,
+        tag: *const libc::c_char,
+        text: *const libc::c_char,
+    ) -> libc::c_int;
+}
+
+pub fn log_info(msg: &str) {
+    if let Ok(c) = CString::new(msg) {
+        unsafe {
+            __android_log_write(
+                ANDROID_LOG_INFO,
+                b"FaceHal\0".as_ptr() as *const _,
+                c.as_ptr(),
+            );
+        }
+    }
+}
+
+pub fn log_err(msg: &str) {
+    if let Ok(c) = CString::new(msg) {
+        unsafe {
+            __android_log_write(
+                ANDROID_LOG_ERROR,
+                b"FaceHal\0".as_ptr() as *const _,
+                c.as_ptr(),
+            );
+        }
+    }
+}
 
 fn release_active_camera() {
     if let Ok(mut st) = ACTIVE_STOP.lock() {
@@ -78,7 +116,7 @@ fn open_camera_with_retry(
         match CameraSession::start(preview, stop.clone(), make_cb()) {
             Ok(cam) => return Ok(cam),
             Err(e) => {
-                error(&format!("camera start attempt {} failed: {e}", attempt + 1));
+                log_err(&format!("camera start attempt {} failed: {e}", attempt + 1));
                 last_err = e;
                 std::thread::sleep(Duration::from_millis(120));
             }
@@ -119,7 +157,7 @@ struct CancelSignal {
 impl Interface for CancelSignal {}
 impl ICancellationSignal for CancelSignal {
     fn cancel(&self) -> BinderResult<()> {
-        info("ICancellationSignal::cancel");
+        log_info("ICancellationSignal::cancel");
         self.stop.store(true, Ordering::SeqCst);
         Ok(())
     }
@@ -134,13 +172,13 @@ impl Interface for FaceSession {}
 impl ISession for FaceSession {
     fn generateChallenge(&self) -> BinderResult<()> {
         let challenge: i64 = 0x434b_386e_4200_0005;
-        info(&format!("generateChallenge -> {challenge:#x}"));
+        log_info(&format!("generateChallenge -> {challenge:#x}"));
         let _ = self.cb.onChallengeGenerated(challenge);
         Ok(())
     }
 
     fn revokeChallenge(&self, challenge: i64) -> BinderResult<()> {
-        info(&format!("revokeChallenge {challenge:#x}"));
+        log_info(&format!("revokeChallenge {challenge:#x}"));
         let _ = self.cb.onChallengeRevoked(challenge);
         Ok(())
     }
@@ -159,7 +197,7 @@ impl ISession for FaceSession {
         _features: &[Feature],
         previewSurface: Option<&NativeHandle>,
     ) -> BinderResult<Strong<dyn ICancellationSignal>> {
-        info(&format!(
+        log_info(&format!(
             "ISession::enroll user={} has_preview={}",
             self.user_id,
             previewSurface.is_some()
@@ -169,13 +207,13 @@ impl ISession for FaceSession {
         *ACTIVE_STOP.lock().unwrap() = Some(stop.clone());
 
         if !init_neural_models() {
-            error("enroll aborted: /vendor/etc/face_models/sface.onnx not loaded");
+            log_err("enroll aborted: /vendor/etc/face_models/sface.onnx not loaded");
             let _ = self.cb.onError(FaceError::HW_UNAVAILABLE, 0);
             return Ok(BnCancellationSignal::new_binder(CancelSignal { stop }));
         }
 
         let Some(face_id) = next_free_face_id(self.user_id) else {
-            error("enroll: max enrollments reached");
+            log_err("enroll: max enrollments reached");
             let _ = self.cb.onError(FaceError::NO_SPACE, 0);
             return Ok(BnCancellationSignal::new_binder(CancelSignal { stop }));
         };
@@ -230,7 +268,7 @@ impl ISession for FaceSession {
                             let hits = dup_hits_cb.fetch_add(1, Ordering::SeqCst) + 1;
                             *ls = now;
                             drop(ls);
-                            info(&format!(
+                            log_info(&format!(
                                 "enroll duplicate hit {hits}/2 against face_id={eid} (sim={sim:.3} >= {dup_thresh:.2})"
                             ));
                             if hits >= 2 {
@@ -251,7 +289,7 @@ impl ISession for FaceSession {
                             if sim_first < 0.45 {
                                 *ls = now;
                                 drop(ls);
-                                info(&format!("enroll rejected inconsistent face frame (sim_first={sim_first:.3})"));
+                                log_info(&format!("enroll rejected inconsistent face frame (sim_first={sim_first:.3})"));
                                 let _ = cb_frame.onEnrollmentFrame(&make_enroll_frame(AcquiredInfo::FACE_OBSCURED));
                                 return;
                             }
@@ -273,7 +311,7 @@ impl ISession for FaceSession {
                             if remaining == 0 {
                                 match save_face(user_id, face_id, &vec) {
                                     Ok(()) => {
-                                        info(&format!(
+                                        log_info(&format!(
                                             "SFace enrollment complete: face_id={face_id} ({count} embeddings, live={live:.2}) user={user_id}"
                                         ));
                                         done_cb.store(true, Ordering::SeqCst);
@@ -281,14 +319,14 @@ impl ISession for FaceSession {
                                         let _ = cb_frame.onEnrollmentProgress(face_id, 0);
                                     }
                                     Err(e) => {
-                                        error(&format!("save_face failed: {e}"));
+                                        log_err(&format!("save_face failed: {e}"));
                                         done_cb.store(true, Ordering::SeqCst);
                                         stop_cb.store(true, Ordering::SeqCst);
                                         let _ = cb_frame.onError(FaceError::UNABLE_TO_PROCESS, 0);
                                     }
                                 }
                             } else {
-                                info(&format!(
+                                log_info(&format!(
                                     "SFace enroll face_id={face_id} progress {count}/{ENROLL_SAMPLES} (live={live:.2})"
                                 ));
                                 let _ = cb_frame.onEnrollmentProgress(face_id, remaining);
@@ -301,7 +339,7 @@ impl ISession for FaceSession {
                         if now.duration_since(*lh) >= Duration::from_millis(450) {
                             *lh = now;
                             if let DetectResult::Spoof(p) = other {
-                                info(&format!("enroll rejected spoof frame (live={p:.2})"));
+                                log_info(&format!("enroll rejected spoof frame (live={p:.2})"));
                             }
                             let info = match other {
                                 DetectResult::TooDark => AcquiredInfo::TOO_DARK,
@@ -345,14 +383,14 @@ impl ISession for FaceSession {
                         if was_cancelled {
                             let _ = cb.onError(FaceError::CANCELED, 0);
                         } else {
-                            info("enrollment timed out");
+                            log_info("enrollment timed out");
                             let _ = cb.onError(FaceError::TIMEOUT, 0);
                         }
                     }
                 });
             }
             Err(e) => {
-                error(&format!("enroll camera start failed: {e}"));
+                log_err(&format!("enroll camera start failed: {e}"));
                 let _ = self.cb.onError(FaceError::HW_UNAVAILABLE, 0);
             }
         }
@@ -361,7 +399,7 @@ impl ISession for FaceSession {
     }
 
     fn authenticate(&self, operationId: i64) -> BinderResult<Strong<dyn ICancellationSignal>> {
-        info(&format!("ISession::authenticate user={} op={operationId}", self.user_id));
+        log_info(&format!("ISession::authenticate user={} op={operationId}", self.user_id));
         release_active_camera();
         let stop = Arc::new(AtomicBool::new(false));
         *ACTIVE_STOP.lock().unwrap() = Some(stop.clone());
@@ -373,7 +411,7 @@ impl ISession for FaceSession {
 
         let faces = load_all_faces(self.user_id);
         if faces.is_empty() {
-            info("authenticate: no enrolled SFace templates");
+            log_info("authenticate: no enrolled SFace templates");
             let _ = self.cb.onError(FaceError::UNABLE_TO_PROCESS, 0);
             return Ok(BnCancellationSignal::new_binder(CancelSignal { stop }));
         }
@@ -417,7 +455,7 @@ impl ISession for FaceSession {
                                 }
                             }
                         }
-                        info(&format!(
+                        log_info(&format!(
                             "SFace auth face={best_id} sim={best_sim:.3}({thr:.2}) live={live:.2}"
                         ));
                         if best_id > 0 && best_sim >= thr {
@@ -431,7 +469,7 @@ impl ISession for FaceSession {
                         }
                     }
                     DetectResult::Spoof(p) => {
-                        info(&format!("auth blocked spoof (live={p:.2})"));
+                        log_info(&format!("auth blocked spoof (live={p:.2})"));
                         streak_cb.store(0, Ordering::SeqCst);
                     }
                     _ => {
@@ -468,14 +506,14 @@ impl ISession for FaceSession {
                         if cancelled {
                             let _ = cb.onError(FaceError::CANCELED, 0);
                         } else {
-                            info("authenticate: no match within timeout -> FaceError::TIMEOUT");
+                            log_info("authenticate: no match within timeout -> FaceError::TIMEOUT");
                             let _ = cb.onError(FaceError::TIMEOUT, 0);
                         }
                     }
                 });
             }
             Err(e) => {
-                error(&format!("auth camera start failed: {e}"));
+                log_err(&format!("auth camera start failed: {e}"));
                 let _ = self.cb.onError(FaceError::HW_UNAVAILABLE, 0);
             }
         }
@@ -491,13 +529,13 @@ impl ISession for FaceSession {
 
     fn enumerateEnrollments(&self) -> BinderResult<()> {
         let ids = list_enrolled_ids(self.user_id);
-        info(&format!("ISession::enumerateEnrollments user={} -> {ids:?}", self.user_id));
+        log_info(&format!("ISession::enumerateEnrollments user={} -> {ids:?}", self.user_id));
         let _ = self.cb.onEnrollmentsEnumerated(&ids);
         Ok(())
     }
 
     fn removeEnrollments(&self, enrollmentIds: &[i32]) -> BinderResult<()> {
-        info(&format!("ISession::removeEnrollments user={} ids={enrollmentIds:?}", self.user_id));
+        log_info(&format!("ISession::removeEnrollments user={} ids={enrollmentIds:?}", self.user_id));
         remove_faces(self.user_id, enrollmentIds);
         let _ = self.cb.onEnrollmentsRemoved(enrollmentIds);
         Ok(())
@@ -535,7 +573,7 @@ impl ISession for FaceSession {
     }
 
     fn close(&self) -> BinderResult<()> {
-        info(&format!("ISession::close user={}", self.user_id));
+        log_info(&format!("ISession::close user={}", self.user_id));
         release_active_camera();
         let _ = self.cb.onSessionClosed();
         Ok(())
@@ -577,7 +615,7 @@ impl Interface for FaceHal {}
 
 impl IFace for FaceHal {
     fn getSensorProps(&self) -> BinderResult<Vec<SensorProps>> {
-        info(&format!("IFace::getSensorProps (maxEnrollmentsPerUser={MAX_FACES_PER_USER})"));
+        log_info(&format!("IFace::getSensorProps (maxEnrollmentsPerUser={MAX_FACES_PER_USER})"));
         Ok(vec![SensorProps {
             commonProps: CommonProps {
                 sensorId: 1,
@@ -606,7 +644,7 @@ impl IFace for FaceHal {
         userId: i32,
         cb: &Strong<dyn ISessionCallback>,
     ) -> BinderResult<Strong<dyn ISession>> {
-        info(&format!("IFace::createSession sensor={sensorId} user={userId}"));
+        log_info(&format!("IFace::createSession sensor={sensorId} user={userId}"));
         let dir = format!("/data/vendor_de/{userId}/facedata");
         let _ = std::fs::create_dir_all(&dir);
         Ok(BnSession::new_binder(FaceSession {
@@ -617,22 +655,20 @@ impl IFace for FaceHal {
 }
 
 fn main() {
-    logging::init();
-    logging::init_rsbinder_logger();
-    info("FaceHal v0.4.4 starting (SFace + MiniFASNetV2, MAX_FACES=5, TIMEOUT-clean, DupGuard)");
+    log_info("FaceHal v0.4.4 starting (SFace + MiniFASNetV2, MAX_FACES=5, TIMEOUT-clean, DupGuard)");
     std::thread::spawn(|| {
         let _ = init_neural_models();
     });
     if let Err(e) = ProcessState::init_default() {
-        error(&format!("binder init failed: {e:?}"));
+        log_err(&format!("binder init failed: {e:?}"));
         std::process::exit(1);
     }
     ProcessState::start_thread_pool();
     let binder = BnFace::new_binder(FaceHal);
     match hub::add_service(SERVICE_NAME, binder.as_binder()) {
-        Ok(()) => info(&format!("registered {SERVICE_NAME}")),
+        Ok(()) => log_info(&format!("registered {SERVICE_NAME}")),
         Err(e) => {
-            error(&format!("register {SERVICE_NAME} failed: {e:?}"));
+            log_err(&format!("register {SERVICE_NAME} failed: {e:?}"));
             std::process::exit(1);
         }
     }

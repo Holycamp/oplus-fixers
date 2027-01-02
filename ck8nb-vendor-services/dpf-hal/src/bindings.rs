@@ -25,11 +25,11 @@ pub use mixlut3d_aidl::vendor::oplus::hardware::display::MixLut3D::IMixLut3D::{
 /// V1 hash from LineageOS aidl_api/vendor.oplus.hardware.displaypanelfeature/1/.hash
 pub const DPF_INTERFACE_HASH: &str = "2a77fa43b874c191dea05b1585626a634d85ad6d";
 pub const DPF_INTERFACE_VERSION: i32 = 1;
-/// V1 unhashed descriptor for vendor.oplus.hardware.displaycolorfeature
-pub const DCF_INTERFACE_HASH: &str = "";
+/// V1 hash from LineageOS aidl_api/vendor.oplus.hardware.displaycolorfeature/1/.hash
+pub const DCF_INTERFACE_HASH: &str = "e9822ad045f4faf5e5888eea9dfbc028deec63c7";
 pub const DCF_INTERFACE_VERSION: i32 = 1;
-/// V2 hash extracted from vendor.oplus.hardware.display.MixLut3D-V2-ndk.so
-pub const MIXLUT3D_INTERFACE_HASH: &str = "00a28bfd523dc2e792d480f9f894f3881f2a9126";
+/// V2 hash from LineageOS aidl_api/vendor.oplus.hardware.display.MixLut3D/2/.hash
+pub const MIXLUT3D_INTERFACE_HASH: &str = "e5c66bf76bff49deff899e6b5e32ee93a8cd0985";
 pub const MIXLUT3D_INTERFACE_VERSION: i32 = 2;
 
 pub const GET_INTERFACE_HASH_TRANSACTION: u32 = 0xfffffe;

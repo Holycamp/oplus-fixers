@@ -14,10 +14,8 @@
 //! - Real live wattage (VBUS*IBUS if present, else real live charging Vbat*Ibat; never counts drain as charge).
 //! - Real PC USB detection using actual kernel nodes (`charger/type`, `charger/usb_type`, `tran-auto-test/chg_type`,
 //!   plus `usb/type`, `usb/usb_type`); never trusts `fast_chg_indicator` (which reads 1 on PC USB).
-//! - SuperVOOC triggers only on genuine fast charging (`!is_pc_sdp && (vbus_mv >= 6500 || live_watts >= 15)`).
+//! - SuperVOOC triggers only on genuine fast charging (`!is_pc_sdp && (ta_w >= 20 || vbus_mv >= 6500 || live_watts >= 15)`).
 //! - Safe toggle-only Bypass Charging (never auto-clears in getter; `switch=1` ON / `switch=0` OFF + `arg2` fix).
-//! - Honest live-wattage tiering on all chargers (`<=20W Normal/0, 21-32W VOOC/1, >=33W SuperVOOC/3`)
-//!   so CV taper shows the real tier instead of inflating to SuperVOOC. PC USB stays tier 0 (Normal).
 
 use rsbinder::{
     hub, Binder, Interface, Parcel, ProcessState, Result as BinderResult, Stability, StatusCode,
@@ -96,13 +94,13 @@ const PATH_TRAN_AICHG_DISABLE: &str = "/sys/devices/platform/charger/tran_aichg_
 const PATH_MTK_CURRENT_CMD: &str = "/proc/mtk_battery_cmd/current_cmd";
 const PATH_THERMAL_THROTTLE: &str = "/sys/devices/platform/charger/Thermal_throttle";
 const PATH_CLABCCT: &str = "/proc/driver/thermal/clabcct";
-const CLABCCT_UNLOCKED: &str = "65000 1000 200000 5 6000 6000";
+const CLABCCT_UNLOCKED: &str = "56000 1000 200000 5 6000 6000";
 const CLABCCT_STOCK: &str = "51000 1000 200000 5 2000 0";
 const PATH_WAKE_LOCK: &str = "/sys/power/wake_lock";
 // Name + timeout in ns: expires by itself if the HAL dies or the charger is pulled.
 const WAKE_LOCK_REQUEST: &str = "oplus_charger_guard 15000000000";
 const PATH_CLABCCT_LCMOFF: &str = "/proc/driver/thermal/clabcct_lcmoff";
-const CLABCCT_LCMOFF_UNLOCKED: &str = "0 65000 1000 200000 5 6000 6000";
+const CLABCCT_LCMOFF_UNLOCKED: &str = "0 56000 1000 200000 5 6000 6000";
 const CLABCCT_LCMOFF_STOCK: &str = "1 53000 1000 200000 5 2000 600";
 static CLABCCT_UNLOCKED_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CLABCCT_WRITABLE: AtomicBool = AtomicBool::new(true);
@@ -139,10 +137,65 @@ fn is_thermal_throttled(temp_decic: i32) -> bool {
 
 // Judged from the node too, so a HAL restart or manual write cannot leave it unlocked.
 fn is_clabcct_unlocked(path: &str) -> bool {
-    fs::read_to_string(path).map(|r| r.contains("target_temp 65000")).unwrap_or(false)
+    fs::read_to_string(path).map(|r| r.contains("target_temp 56000")).unwrap_or(false)
+}
+
+// Vendor values we overwrote while lifting, put back when the guard hands control back.
+static SAVED_TRAN_CURRENT: Mutex<Option<String>> = Mutex::new(None);
+static SAVED_BCC: Mutex<Option<i32>> = Mutex::new(None);
+static GUARD_LOCK: Mutex<()> = Mutex::new(());
+const TRAN_CURRENT_LIFTED: &str = "6000000,6000000";
+const BCC_LIFTED: &str = "6000";
+
+// A single failed write stops retries (keeps logcat quiet), but only until the next unplug.
+static BCC_WRITABLE: AtomicBool = AtomicBool::new(true);
+static TRAN_CURRENT_WRITABLE: AtomicBool = AtomicBool::new(true);
+
+fn rearm_writes() {
+    for flag in [&CLABCCT_WRITABLE, &CLABCCT_LCMOFF_WRITABLE, &BCC_WRITABLE, &TRAN_CURRENT_WRITABLE] {
+        flag.store(true, Ordering::Relaxed);
+    }
+}
+
+// Other vendor throttles we cleared: (node, vendor value, value we wrote).
+static SAVED_THROTTLES: Mutex<Vec<(&'static str, String, &'static str)>> = Mutex::new(Vec::new());
+
+fn lift_throttle(path: &'static str, ours: &'static str) {
+    let Ok(raw) = fs::read_to_string(path) else { return };
+    let prev = raw.trim().to_string();
+    if prev.is_empty() || prev == ours || !write_sysfs_str(path, ours) {
+        return;
+    }
+    let mut saved = SAVED_THROTTLES.lock().unwrap_or_else(|e| e.into_inner());
+    saved.retain(|(p, _, _)| *p != path);
+    saved.push((path, prev, ours));
+}
+
+// Only undo our own value: if the vendor or ColorOS has written since, theirs stays.
+fn restore_current_caps() {
+    let saved = std::mem::take(&mut *SAVED_THROTTLES.lock().unwrap_or_else(|e| e.into_inner()));
+    for (path, prev, ours) in saved {
+        if fs::read_to_string(path).map(|v| v.trim() == ours).unwrap_or(false) {
+            let _ = write_sysfs_str(path, &prev);
+        }
+    }
+    if let Some(prev) = SAVED_TRAN_CURRENT.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let ours = fs::read_to_string(PATH_TRAN_SET_CURRENT)
+            .map(|v| v.trim().starts_with("6000000"))
+            .unwrap_or(false);
+        if ours {
+            let _ = write_sysfs_str(PATH_TRAN_SET_CURRENT, &prev);
+        }
+    }
+    if let Some(prev) = SAVED_BCC.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if read_sysfs_i32(PATH_BCC_CURRENT, 0) == 6000 {
+            let _ = write_sysfs_str(PATH_BCC_CURRENT, &prev.to_string());
+        }
+    }
 }
 
 fn restore_clabcct_stock() {
+    restore_current_caps();
     let ours = CLABCCT_UNLOCKED_ACTIVE.swap(false, Ordering::Relaxed);
     if (ours || is_clabcct_unlocked(PATH_CLABCCT)) && CLABCCT_WRITABLE.load(Ordering::Relaxed) {
         let _ = write_sysfs_str(PATH_CLABCCT, CLABCCT_STOCK);
@@ -154,12 +207,16 @@ fn restore_clabcct_stock() {
 }
 
 fn sync_full_speed_charge_guard(online: bool, pc_online: bool, bypass: bool, temp_decic: i32, cap: i32) {
-    if !online || pc_online || bypass {
-        THERMAL_THROTTLED.store(false, Ordering::Relaxed);
-        restore_clabcct_stock();
-        return;
+    // Binder threads and the guard thread both land here; never interleave unlock and restore.
+    let _guard = GUARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // PC USB is low-power: never unlock the MTK AP-temp cooler on PC USB,
+    // only wall charging may keep clabcct unlocked below 45.0C TBAT / 95% SOC.
+    // Tracked even while unplugged, so a replug at 44.5C stays throttled until <=44.0C.
+    let hot = is_thermal_throttled(temp_decic);
+    if !online {
+        rearm_writes();
     }
-    if is_thermal_throttled(temp_decic) || cap >= FULL_SPEED_MAX_CAP {
+    if !online || bypass || pc_online || hot || cap >= FULL_SPEED_MAX_CAP {
         restore_clabcct_stock();
         return;
     }
@@ -173,7 +230,7 @@ fn sync_full_speed_charge_guard(online: bool, pc_online: bool, bypass: bool, tem
                 .and_then(|l| l.split_whitespace().next())
                 .and_then(|v| v.parse::<i32>().ok())
                 .unwrap_or(0);
-            if cur_ma < 5500 {
+            if cur_ma < 5500 && !raw.contains("target_temp 56000") {
                 if write_sysfs_str(PATH_CLABCCT, CLABCCT_UNLOCKED) {
                     CLABCCT_UNLOCKED_ACTIVE.store(true, Ordering::Relaxed);
                 } else {
@@ -196,7 +253,7 @@ fn sync_full_speed_charge_guard(online: bool, pc_online: bool, bypass: bool, tem
         if let Ok(raw) = fs::read_to_string(PATH_CLABCCT_LCMOFF) {
             let needs_unlock = raw.lines().next().map(|l| l.trim().ends_with(" 1")).unwrap_or(false)
                 || raw.lines().nth(1).and_then(|l| l.trim().parse::<i32>().ok()).unwrap_or(0) < 5500;
-            if needs_unlock {
+            if needs_unlock && !raw.contains("target_temp 56000") {
                 if write_sysfs_str(PATH_CLABCCT_LCMOFF, CLABCCT_LCMOFF_UNLOCKED) {
                     CLABCCT_LCMOFF_UNLOCKED_ACTIVE.store(true, Ordering::Relaxed);
                 } else {
@@ -205,37 +262,31 @@ fn sync_full_speed_charge_guard(online: bool, pc_online: bool, bypass: bool, tem
             }
         }
     }
-    // Clear MTK thermal_manager current_cmd throttle back to unthrottled ("0 0")
-    if let Ok(cur_cmd) = fs::read_to_string(PATH_MTK_CURRENT_CMD) {
-        if cur_cmd.trim() != "0 0" {
-            let _ = write_sysfs_str(PATH_MTK_CURRENT_CMD, "0 0");
-        }
-    }
-    if read_sysfs_i32(PATH_CHG_CTRL_LIMIT, 0) > 0 {
-        let _ = write_sysfs_str(PATH_CHG_CTRL_LIMIT, "0");
-    }
+    // Clear MTK thermal_manager current_cmd and the other soft throttles, remembering the
+    // vendor values so 45C / 95% hands back exactly what was there.
+    lift_throttle(PATH_MTK_CURRENT_CMD, "0 0");
+    lift_throttle(PATH_CHG_CTRL_LIMIT, "0");
+    lift_throttle(PATH_THERMAL_THROTTLE, "0");
+    // Charger on/off switches, not speed limits: cleared, never restored.
     if read_sysfs_i32(PATH_TRAN_AICHG_DISABLE, 0) > 0 {
         let _ = write_sysfs_str(PATH_TRAN_AICHG_DISABLE, "0");
     }
     if read_sysfs_i32(PATH_INPUT_SUSPEND, 0) > 0 {
         let _ = write_sysfs_str(PATH_INPUT_SUSPEND, "0");
     }
-    if read_sysfs_i32(PATH_THERMAL_THROTTLE, 0) > 0 {
-        let _ = write_sysfs_str(PATH_THERMAL_THROTTLE, "0");
-    }
     // Restore ColorOS bcc_current after thermal cooldown (<=44.0C) so 33W resumes immediately
-    static BCC_WRITABLE: AtomicBool = AtomicBool::new(true);
     if BCC_WRITABLE.load(Ordering::Relaxed) {
         let bcc = read_sysfs_i32(PATH_BCC_CURRENT, 0);
         if bcc > 0 && bcc < 5500 {
-            if !write_sysfs_str(PATH_BCC_CURRENT, "6000") {
+            if write_sysfs_str(PATH_BCC_CURRENT, BCC_LIFTED) {
+                *SAVED_BCC.lock().unwrap_or_else(|e| e.into_inner()) = Some(bcc);
+            } else {
                 BCC_WRITABLE.store(false, Ordering::Relaxed);
             }
         }
     }
     // Clear Transsion tran_set_current thermal cap (e.g. "1700000,2100000") below 45C / 95% SOC;
     // disable further writes if kernel rejects with EINVAL so logcat stays silent.
-    static TRAN_CURRENT_WRITABLE: AtomicBool = AtomicBool::new(true);
     if TRAN_CURRENT_WRITABLE.load(Ordering::Relaxed) {
         if let Ok(raw) = fs::read_to_string(PATH_TRAN_SET_CURRENT) {
             let first_ua = raw
@@ -245,8 +296,11 @@ fn sync_full_speed_charge_guard(online: bool, pc_online: bool, bypass: bool, tem
                 .and_then(|v| v.trim().parse::<i32>().ok())
                 .unwrap_or(0);
             if first_ua > 0 && first_ua < 5_500_000 {
-                let ok = write_sysfs_str(PATH_TRAN_SET_CURRENT, "6000000,6000000");
-                if !ok {
+                let ok = write_sysfs_str(PATH_TRAN_SET_CURRENT, TRAN_CURRENT_LIFTED);
+                if ok {
+                    *SAVED_TRAN_CURRENT.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(raw.trim().to_string());
+                } else {
                     TRAN_CURRENT_WRITABLE.store(false, Ordering::Relaxed);
                 }
                 log_info(&format!("tran_set_current lift ({first_ua} -> 6000000,6000000) ok={ok}"));
@@ -490,7 +544,13 @@ fn read_snapshot_fresh() -> ChgSnapshot {
         0
     };
 
-    // ta_w / adapter_capacity no longer used for tiering — honest live_watts only.
+    let ta_w = if online && !bypass {
+        read_sysfs_i32(PATH_TA_POWER, 0)
+            .max(read_sysfs_i32(PATH_ADAPTER_CAP, 0))
+            .clamp(0, 100)
+    } else {
+        0
+    };
 
     let tran_vbus_mv = if online { read_sysfs_i32(PATH_TRAN_VBUS, 0) } else { 0 };
     let tran_ibus_ma = if online { read_sysfs_i32(PATH_TRAN_IBUS, 0).abs() } else { 0 };
@@ -498,44 +558,40 @@ fn read_snapshot_fresh() -> ChgSnapshot {
     let tran_ita_ma = if online { read_sysfs_i32(PATH_TRAN_ITA, 0).abs() } else { 0 };
 
     // Compute real live measured wattage across BOTH charge-pump (vta*ita) and buck (vbus*ibus / vbat*ibat) paths.
-    // Result in tenths of a watt (e.g. 335 = 33.5W) so decimals survive for display.
     let w_ta = if tran_vta_mv >= 3000 && tran_ita_ma >= 50 {
-        (((tran_vta_mv as i64 * tran_ita_ma as i64) + 50_000) / 100_000) as i32
+        (((tran_vta_mv as i64 * tran_ita_ma as i64) + 500_000) / 1_000_000) as i32
     } else {
         0
     };
     let w_tran_bus = if tran_vbus_mv >= 3000 && tran_ibus_ma >= 50 {
-        (((tran_vbus_mv as i64 * tran_ibus_ma as i64) + 50_000) / 100_000) as i32
+        (((tran_vbus_mv as i64 * tran_ibus_ma as i64) + 500_000) / 1_000_000) as i32
     } else {
         0
     };
     let w_bus = if vbus_mv >= 3000 && ibus_ma >= 50 {
-        (((vbus_mv as i64 * ibus_ma as i64) + 50_000) / 100_000) as i32
+        (((vbus_mv as i64 * ibus_ma as i64) + 500_000) / 1_000_000) as i32
     } else {
         0
     };
     let w_bat = if bat_chg_ma > 50 {
-        (((vol_mv as i64 * bat_chg_ma as i64) + 50_000) / 100_000) as i32
+        (((vol_mv as i64 * bat_chg_ma as i64) + 500_000) / 1_000_000) as i32
     } else {
         0
     };
     let live_watts = if !online || bypass {
         0
     } else {
-        w_ta.max(w_tran_bus).max(w_bus).max(w_bat).max(10)
+        w_ta.max(w_tran_bus).max(w_bus).max(w_bat).max(1)
     }
-    .clamp(0, 1000);
+    .clamp(0, 100);
 
     let is_pc_sdp = online && detect_pc_usb();
-    // Strict 3-tier charging display (wall-only, never PC USB or bypass):
-    // <= 20W -> 0 (Normal), 21..32W -> 1 (VOOC), >= 33W -> 3 (SuperVOOC)
-    // Honest live measured wattage only — tier reflects real power, never inflated by ta_w.
-    // <= 20W -> 0 (Normal), 21..32W -> 1 (VOOC), >= 33W -> 3 (SuperVOOC)
-    // PC USB and bypass always tier 0 (Normal).
-    let tier_watts = live_watts;
-    let chg_tier = if !online || is_pc_sdp || bypass || tier_watts <= 200 {
+    // Strict 3-tier charging display based strictly on honest live_watts (wall-only, never PC USB or bypass):
+    // <=20W Normal (0), 21-32W VOOC (1), >=33W SuperVOOC (3).
+    let _ = ta_w;
+    let chg_tier = if !online || is_pc_sdp || bypass || live_watts <= 20 {
         0
-    } else if tier_watts >= 330 {
+    } else if live_watts >= 33 {
         3
     } else {
         1
@@ -643,20 +699,16 @@ fn set_bypass_state(enable: bool) {
     BYPASS_ACTIVE.store(final_enable, Ordering::Relaxed);
     let val = if final_enable { "1" } else { "0" };
     let inv = if final_enable { "0" } else { "1" };
-    let mut wrote_any = false;
+    // input_suspend cuts the charger off (phone drains on battery), which is not bypass:
+    // set it only when no real bypass node accepted the write, but always clear it on OFF.
+    let mut real_node = false;
     for &p in BYPASS_PATHS {
-        if write_sysfs_str(p, val) {
-            wrote_any = true;
-        } else {
-            log_info(&format!("bypass node not writable: {p}"));
+        if p == PATH_INPUT_SUSPEND && final_enable && real_node {
+            continue;
         }
+        real_node |= write_sysfs_str(p, val);
     }
-    if !wrote_any {
-        log_info("bypass: none of the BYPASS_PATHS nodes are writable on this device");
-    }
-    if !write_sysfs_str(PATH_MMI_CHG_ENABLE, inv) {
-        log_info(&format!("mmi node not writable: {PATH_MMI_CHG_ENABLE}"));
-    }
+    write_sysfs_str(PATH_MMI_CHG_ENABLE, inv);
     invalidate_cache();
 }
 
@@ -710,7 +762,7 @@ fn parse_enable_str(s: &str) -> bool {
     trimmed.parse::<i32>().unwrap_or(0) > 0
 }
 
-/// Returns ColorOS 17 UI decimal SOC 8-field CSV (`"<soc_x100>,<rate>,0,0,0,0,0,0"`) while charging
+/// Returns ColorOS 17 UI decimal SOC 8-field CSV (`"<rate>,<soc_x100>,0,0,0,0,0,0"`) while charging
 /// (both screen ON and screen OFF), or `"0,0,0,0,0,0,0,0"` when unplugged / in bypass / full.
 fn build_ui_soc_decimal(s: &ChgSnapshot) -> String {
     if !s.online || s.bypass || s.cap >= 100 {
@@ -718,8 +770,8 @@ fn build_ui_soc_decimal(s: &ChgSnapshot) -> String {
     }
     let soc_x100 = s.soc_x100.clamp(100, 9999);
     let chg_ma = s.bat_chg_ma.max(0);
-    // Decimal rate 0 when not actually drawing charge current (honest: never inflate speed).
-    let rate = if chg_ma == 0 { 0 } else { (chg_ma / 60).clamp(5, 100) };
+    // Always keep decimal rate >= 5 while plugged in & charging (Slow, VOOC, or SuperVOOC)
+    let rate = (chg_ma / 60).clamp(5, 100);
     format!("{rate},{soc_x100},0,0,0,0,0,0")
 }
 
@@ -728,7 +780,7 @@ fn build_json_update() -> String {
     let rm = (s.cap * s.fcc_mah) / 100;
     let bypass = if s.bypass { 1 } else { 0 };
     let icon = s.chg_tier;
-    let power = if s.online && !s.bypass { s.live_watts as f64 / 10.0 } else { 0.0 };
+    let power = if s.online && !s.bypass { s.live_watts } else { 0 };
     // Always enable decimal ring while plugged in & charging (uiIconType still enforces 3-tier Normal/VOOC/SuperVOOC)
     let fast = if s.online && !s.bypass { 1 } else { 0 };
     let rem_min = if s.online && !s.bypass && s.cap < 100 {
@@ -751,7 +803,7 @@ fn build_soh_mesg() -> String {
     let cc = rm * 1000;
 
     let dec_val = if s.online && !s.bypass && s.cap < 100 { s.soc_x100.clamp(100, 9999) } else { 0 };
-    let dec_rate = if !s.online || s.bypass || s.cap >= 100 { 0 } else if s.live_watts >= 250 { 90 } else if s.live_watts >= 150 { 60 } else { 30 };
+    let dec_rate = if !s.online || s.bypass || s.cap >= 100 { 0 } else if s.live_watts >= 25 { 90 } else if s.live_watts >= 15 { 60 } else { 30 };
     format!(
         "soh={};fcc={};rm={};cc={};vol={};temp={};cur={};soc={};batt_auth=1;cycle={};qmax={};soc_decimal={};soc_decimal_rate={}",
         s.soh, s.fcc_mah, rm, cc, s.vol_mv, s.temp, s.cur_ma, s.cap, s.cycle, s.fcc_mah, dec_val, dec_rate
@@ -861,11 +913,7 @@ impl rsbinder::Remotable for ChargerBinderService {
                 if arg1.contains("Update") || cmd == 30 {
                     return reply_ok_str(reply, &build_json_update());
                 }
-                let real_watts = if s.online && !s.bypass {
-                    format!("{}.{}W", s.live_watts / 10, s.live_watts % 10)
-                } else {
-                    "0W".to_string()
-                };
+                let real_watts = if s.online && !s.bypass { s.live_watts.to_string() } else { "0".to_string() };
                 match cmd {
                     0 => reply_ok_str(reply, match s.chg_tier { 3 => "3", 1 => "1", _ => "0" }),
                     1 | 2 | 3 | 4 | 5 | 20 => reply_ok_str(reply, &real_watts),
@@ -1059,9 +1107,8 @@ fn main() {
     }
     set_bypass_state(false);
     std::thread::spawn(|| loop {
-        // Keep the thermal guard alive between binder calls; respect the cache so we do not
-        // re-read sysfs when a snapshot is still fresh. Slow on battery to cut wakeups.
-        let secs = if get_snapshot().online { 5 } else { 30 };
+        // Fast while plugged (thermal guard needs it), slow on battery to cut wakeups.
+        let secs = if read_snapshot_fresh().online { 3 } else { 10 };
         std::thread::sleep(Duration::from_secs(secs));
     });
     if let Err(e) = ProcessState::init_default() {

@@ -1,45 +1,35 @@
-// Generates the android.hardware.biometrics.face AIDL bindings (all packages
-// under aidl/ are walked into one combined bindings.rs) and injects the
-// reserved getInterfaceVersion/getInterfaceHash transaction arms before the
-// UnknownTransaction fallback arm, mirroring perf-hal's build.rs.
-use std::{env, path::PathBuf};
+use std::path::{Path, PathBuf};
 
-fn main() {
-    let aidl_dir = PathBuf::from("aidl");
-    let out_file = PathBuf::from(env::var("OUT_DIR").unwrap()).join("bindings.rs");
-
-    rsbinder_aidl::Builder::new()
-        .source(aidl_dir.clone())
-        .output(&out_file)
-        .generate()
-        .expect("failed to generate face AIDL bindings");
-
-    println!("cargo:rerun-if-changed=aidl");
-
-    let content = std::fs::read_to_string(&out_file).unwrap();
-    let needle = "_ => ::core::result::Result::Err(rsbinder::StatusCode::UnknownTransaction),";
-    let mut patched = String::with_capacity(content.len() + 1024);
-    let mut n = 0;
-    for line in content.lines() {
-        if line.trim() == needle {
-            let i = &line[..line.len() - line.trim_start().len()];
-            patched.push_str(&format!(
-                "{i}crate::bindings::GET_INTERFACE_HASH_TRANSACTION => {{\n\
-                 {i}    _reply.write(&rsbinder::Status::from(rsbinder::StatusCode::Ok))?;\n\
-                 {i}    _reply.write(&crate::bindings::INTERFACE_HASH.to_string())?;\n\
-                 {i}    Ok(())\n{i}}}\n\
-                 {i}crate::bindings::GET_INTERFACE_VERSION_TRANSACTION => {{\n\
-                 {i}    _reply.write(&rsbinder::Status::from(rsbinder::StatusCode::Ok))?;\n\
-                 {i}    _reply.write(&crate::bindings::INTERFACE_VERSION)?;\n\
-                 {i}    Ok(())\n{i}}}\n{i}{needle}\n"));
-            n += 1;
-        } else {
-            patched.push_str(line);
-            patched.push('\n');
+fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).expect("read aidl dir") {
+        let path = entry.expect("aidl entry").path();
+        if path.is_dir() {
+            collect(&path, out);
+        } else if path.extension().is_some_and(|e| e == "aidl") {
+            out.push(path);
         }
     }
-    assert!(n > 0, "no fallback arm found in generated bindings");
+}
 
-    std::fs::write(&out_file, patched).unwrap();
-    println!("cargo:rustc-link-lib=dylib=log");
+fn main() {
+    let out_dir = std::env::var("OUT_DIR").unwrap();
+    let mut files = Vec::new();
+    collect(Path::new("aidl"), &mut files);
+    files.sort();
+
+    // IFace and ISession must answer getInterfaceVersion() = 2 (matches the VINTF manifest);
+    // the framework calls it before creating a session. version() only applies to single files.
+    let mut builder = rsbinder_aidl::Builder::new().include_dir("aidl");
+    for file in files {
+        let versioned = file.ends_with("face/IFace.aidl") || file.ends_with("face/ISession.aidl");
+        builder = builder.source(file);
+        if versioned {
+            builder = builder.version(2);
+        }
+    }
+    builder
+        .output(PathBuf::from(out_dir).join("face_aidl.rs"))
+        .generate()
+        .expect("failed to generate face AIDL bindings");
+    println!("cargo:rerun-if-changed=aidl");
 }

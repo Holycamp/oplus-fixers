@@ -381,11 +381,18 @@ fn run_neural_pipeline(frame: &YuvFrame, b: FaceBox, check_liveness: bool) -> De
     // 3) AI Anti-Spoofing / Liveness gate (MiniFASNetV2)
     let mut live_prob = 1.0f32;
     if check_liveness {
-        if let Some(p) = run_liveness(frame, b) {
-            live_prob = p;
-            if p < DEFAULT_LIVENESS_THRESHOLD {
-                return DetectResult::Spoof(p);
+        match run_liveness(frame, b) {
+            Some(p) => {
+                live_prob = p;
+                if p < DEFAULT_LIVENESS_THRESHOLD {
+                    return DetectResult::Spoof(p);
+                }
             }
+            // Model is loaded but inference failed: never pass the frame unchecked.
+            None if matches!(LIVENESS_MODEL.get(), Some(Some(_))) => {
+                return DetectResult::Spoof(0.0);
+            }
+            None => {}
         }
     }
 

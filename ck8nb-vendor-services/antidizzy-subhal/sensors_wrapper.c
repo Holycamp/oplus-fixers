@@ -1,5 +1,5 @@
 /*
- * CK8nB Motion Assist + Adaptive Tone + Shake-to-Launch Pure-C Sensor HAL 1.0 Wrapper (v2.5)
+ * CK8nB Motion Assist + Adaptive Tone + Shake-to-Launch Pure-C Sensor HAL 1.0 Wrapper (v2.4)
  *
  * Wraps stock /vendor/lib64/hw/sensors.mt6893.real.so via standard C HMI
  * (struct sensors_module_t) with zero C++/HIDL/VNDK ABI coupling.
@@ -821,23 +821,21 @@ static int wrap_poll(sensors_poll_device_1_t* dev, sensors_event_t* data, int co
             float lz = az - w->s_gz;
             float lin = sqrtf(lx * lx + ly * ly + lz * lz);
 
-            /* True 2-shake (double-chop) detector (v2.5 tuned):
-             * Single-shake accel+decel spike finishes within <120 ms; requiring a >=160 ms
-             * inter-chop gap (up to 900 ms) with >=16.5 m/s^2 threshold blocks 1-shake
-             * false triggers & pocket bumps (<10 m/s^2) while catching natural fast chop-chop. */
-            if (!w->shake_in_peak && lin >= 16.5f) {
+            /* True 2-shake (double-chop) detector:
+             * A single shake produces accel+decel peaks within <250 ms; requiring a >=260 ms
+             * inter-chop refractory gap (up to 750 ms) with >=22.0 m/s^2 threshold ensures
+             * 1 shake NEVER triggers, while 2 distinct chops fire reliably with 1.8 s cooldown. */
+            if (!w->shake_in_peak && lin >= 22.0f) {
                 w->shake_in_peak = true;
                 if (w->shake_last_fire_ns == 0 || (ts - w->shake_last_fire_ns) >= 1800000000LL) {
-                    if (w->shake_peak_count == 0 || (ts - w->shake_last_peak_ns) > 900000000LL) {
+                    if (w->shake_peak_count == 0 || (ts - w->shake_last_peak_ns) > 750000000LL) {
                         w->shake_peak_count = 1;
                         w->shake_last_peak_ns = ts;
-                    } else if ((ts - w->shake_last_peak_ns) >= 160000000LL) {
+                    } else if ((ts - w->shake_last_peak_ns) >= 260000000LL) {
                         w->shake_peak_count++;
                         w->shake_last_peak_ns = ts;
                     }
-                    /* out < count is guaranteed by the for-loop guard at line 802; explicit re-check
-                     * here keeps this write bounded even if the loop guard is ever relaxed. */
-                    if (w->shake_peak_count >= 2 && out < count) {
+                    if (w->shake_peak_count >= 2) {
                         sensors_event_t* ev = &data[out++];
                         memset(ev, 0, sizeof(*ev));
                         ev->version   = (int32_t)sizeof(sensors_event_t);
@@ -851,7 +849,7 @@ static int wrap_poll(sensors_poll_device_1_t* dev, sensors_event_t* data, int co
                         LOGI("ShakeQuickLaunch (33171085) fired (double-chop lin=%.1f)", lin);
                     }
                 }
-            } else if (w->shake_in_peak && lin < 7.0f) {
+            } else if (w->shake_in_peak && lin < 9.0f) {
                 w->shake_in_peak = false;
             }
         }
