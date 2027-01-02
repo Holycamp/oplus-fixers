@@ -49,7 +49,7 @@ jobs:
             cargo build --release --manifest-path ck8nb-vendor-services/charger-v12/Cargo.toml --target aarch64-linux-android
           fi
 
-      - name: Stage /vendor/ package
+      - name: Stage /vendor/ and /system/ drop-in package
         run: |
           mkdir -p dist/vendor/bin/hw
           if [ -d ck8nb-vendor-services/charger-v12/out ]; then
@@ -59,7 +59,11 @@ jobs:
           fi
           cp -r ck8nb-vendor-services/charger-v12/vendor/. dist/vendor/ 2>/dev/null || true
           chmod 0755 dist/vendor/bin/hw/*
-          ls -lh dist/vendor/bin/hw/
+          if [ -d ck8nb-vendor-services/charger-v12/out-system ]; then
+            cp -r ck8nb-vendor-services/charger-v12/out-system/. dist/
+            chmod 0644 dist/system/system/lib64/*.so 2>/dev/null || true
+          fi
+          find dist -maxdepth 5 -ls
 
       - uses: actions/upload-artifact@v4
         with:
